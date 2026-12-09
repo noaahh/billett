@@ -150,6 +150,32 @@ func scanIngestion(row scanner) (model.Ingestion, error) {
 	return ingestion, nil
 }
 
+// PolledMessageSeen reports whether a poller has already handed the
+// message with this mailbox-specific ID to ingestion.
+func (s *Store) PolledMessageSeen(ctx context.Context, source, externalID string) (bool, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM polled_messages WHERE source = ? AND external_id = ?`,
+		source, externalID,
+	).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("look up polled message: %w", err)
+	}
+	return count > 0, nil
+}
+
+func (s *Store) MarkPolledMessage(ctx context.Context, source, externalID, ingestionID string) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO polled_messages (source, external_id, ingestion_id, seen_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT(source, external_id) DO UPDATE SET ingestion_id = excluded.ingestion_id
+`, source, externalID, ingestionID, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("record polled message: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) PatchJourney(ctx context.Context, id string, patch model.JourneyPatch) (model.Journey, error) {
 	journey, err := s.GetJourney(ctx, id)
 	if err != nil {

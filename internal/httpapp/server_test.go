@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"mime/multipart"
@@ -15,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"billett/internal/ingest"
+	"billett/internal/mailpoll"
 	"billett/internal/model"
 	"billett/internal/routes"
 	"billett/internal/store"
@@ -27,7 +30,7 @@ func TestUploadListsJourneyAndDeduplicates(t *testing.T) {
 	}
 	defer database.Close()
 
-	app, err := New(database, routes.NewMatcher(""), "", log.New(io.Discard, "", 0))
+	app, err := New(database, routes.NewMatcher(""), log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,7 +89,7 @@ func TestUploadStoresEveryOnlinePurchaseTicket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	app, err := New(database, routes.NewMatcher(""), "", log.New(io.Discard, "", 0))
+	app, err := New(database, routes.NewMatcher(""), log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +146,7 @@ func TestImportReturnsWhileRouteMatchesInBackground(t *testing.T) {
 		started: make(chan struct{}),
 		release: make(chan struct{}),
 	}
-	app, err := New(database, matcher, "", log.New(io.Discard, "", 0))
+	app, err := New(database, matcher, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -240,97 +243,135 @@ func (m *blockingRouteMatcher) MatchWithProgress(
 	}, nil
 }
 
-func TestHealthReportsInboundEmailConfiguration(t *testing.T) {
+func TestHealthReportsMailPollingDisabled(t *testing.T) {
 	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-
-	for _, test := range []struct {
-		name       string
-		token      string
-		configured bool
-	}{
-		{name: "disabled", configured: false},
-		{name: "enabled", token: "test-token", configured: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			app, err := New(database, routes.NewMatcher(""), test.token, log.New(io.Discard, "", 0))
-			if err != nil {
-				t.Fatal(err)
-			}
-			request := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-			response := httptest.NewRecorder()
-			app.Handler().ServeHTTP(response, request)
-			if response.Code != http.StatusOK {
-				t.Fatalf("got %d, want %d", response.Code, http.StatusOK)
-			}
-			var result struct {
-				OK                     bool `json:"ok"`
-				InboundEmailConfigured bool `json:"inboundEmailConfigured"`
-			}
-			if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-				t.Fatal(err)
-			}
-			if !result.OK || result.InboundEmailConfigured != test.configured {
-				t.Fatalf("unexpected health response: %+v", result)
-			}
-		})
-	}
-}
-
-func TestInboundEndpointRequiresConfiguredToken(t *testing.T) {
-	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	app, err := New(database, routes.NewMatcher(""), log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
-	app, err := New(database, routes.NewMatcher(""), "", log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	request := httptest.NewRequest(http.MethodPost, "/api/inbound-email", bytes.NewBufferString("email"))
 	response := httptest.NewRecorder()
-	app.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusServiceUnavailable {
-		t.Fatalf("got %d, want %d", response.Code, http.StatusServiceUnavailable)
+	app.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("got %d, want %d", response.Code, http.StatusOK)
+	}
+	var result struct {
+		OK          bool `json:"ok"`
+		MailPolling struct {
+			Configured bool `json:"configured"`
+		} `json:"mailPolling"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.MailPolling.Configured {
+		t.Fatalf("unexpected health response: %+v", result)
 	}
 }
 
-func TestInboundEndpointAcceptsRawEmailWithToken(t *testing.T) {
+type fakeMailPoller struct {
+	database *store.Store
+	raw      []byte
+	err      error
+	polls    chan struct{}
+}
+
+func (p *fakeMailPoller) Poll(ctx context.Context) (mailpoll.Report, error) {
+	defer func() { p.polls <- struct{}{} }()
+	if p.err != nil {
+		return mailpoll.Report{}, p.err
+	}
+	// Stores the journey as a command-line import would: pending, not queued.
+	result, err := (&ingest.Service{Store: p.database}).Import(ctx, p.raw, ingest.Source{Kind: "gmail", Name: "gmail-1.eml"})
+	return mailpoll.Report{New: 1, Imported: 1, Journeys: result.Created}, err
+}
+
+func TestMailPollerQueuesNewJourneysForRouteMatching(t *testing.T) {
 	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
-	app, err := New(database, routes.NewMatcher(""), "test-token", log.New(io.Discard, "", 0))
-	if err != nil {
-		t.Fatal(err)
-	}
 	raw, err := os.ReadFile(filepath.Join("..", "emailparse", "testdata", "easyride.eml"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	poller := &fakeMailPoller{database: database, raw: raw, polls: make(chan struct{}, 1)}
+	matcher := &blockingRouteMatcher{started: make(chan struct{}), release: make(chan struct{})}
+	app, err := NewWithConfig(database, matcher, Config{MailPoller: poller, MailPollInterval: time.Hour}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := app.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-poller.polls
+	select {
+	case <-matcher.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("route worker did not pick up the polled journey")
+	}
+	close(matcher.release)
 
-	request := httptest.NewRequest(http.MethodPost, "/api/inbound-email", bytes.NewReader(raw))
-	request.Header.Set("Authorization", "Bearer test-token")
 	response := httptest.NewRecorder()
-	app.Handler().ServeHTTP(response, request)
-	if response.Code != http.StatusCreated {
-		t.Fatalf("got %d, want %d: %s", response.Code, http.StatusCreated, response.Body.String())
+	app.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	var health struct {
+		OK          bool `json:"ok"`
+		MailPolling struct {
+			Configured    bool   `json:"configured"`
+			LastSuccessAt string `json:"lastSuccessAt"`
+		} `json:"mailPolling"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &health); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || !health.OK || !health.MailPolling.Configured || health.MailPolling.LastSuccessAt == "" {
+		t.Fatalf("unexpected health after a poll: %d %s", response.Code, response.Body.String())
 	}
 }
 
-func TestBasicAuthenticationProtectsDashboardButNotHealthOrInbound(t *testing.T) {
+func TestHealthFailsWhenMailPollingIsStale(t *testing.T) {
+	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	poller := &fakeMailPoller{err: fmt.Errorf("invalid_grant"), polls: make(chan struct{}, 1)}
+	app, err := NewWithConfig(database, routes.NewMatcher(""), Config{MailPoller: poller, MailPollInterval: time.Hour}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := app.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	<-poller.polls
+	// Pretend the server has been failing to poll for longer than allowed.
+	app.pollMu.Lock()
+	app.poll.startedAt = time.Now().Add(-5 * time.Hour)
+	app.pollMu.Unlock()
+
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if response.Code != http.StatusServiceUnavailable || !strings.Contains(response.Body.String(), "invalid_grant") {
+		t.Fatalf("got %d %s, want 503 naming the poll error", response.Code, response.Body.String())
+	}
+}
+
+func TestBasicAuthenticationProtectsDashboardButNotHealth(t *testing.T) {
 	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer database.Close()
 	app, err := NewWithConfig(database, routes.NewMatcher(""), Config{
-		InboundToken: "inbound-token", AuthUsername: "owner", AuthPassword: "strong-password",
+		AuthUsername: "owner", AuthPassword: "strong-password",
 	}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)

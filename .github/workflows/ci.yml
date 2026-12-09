@@ -30,9 +30,6 @@ jobs:
       - name: Check known Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
 
-      - name: Test Cloudflare email adapter
-        run: node --test deploy/cloudflare-email-worker/src/index.test.js
-
       - name: Build application
         run: go build ./cmd/billett
 

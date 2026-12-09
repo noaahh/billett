@@ -124,7 +124,7 @@ func messageMetadata(raw []byte) (string, string) {
 
 func normalizedSourceKind(value string) string {
 	switch strings.TrimSpace(value) {
-	case "browser", "inbound", "eml", "mbox":
+	case "browser", "gmail", "eml", "mbox":
 		return strings.TrimSpace(value)
 	default:
 		return "unknown"

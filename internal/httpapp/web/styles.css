@@ -1178,12 +1178,12 @@ footer {
   text-underline-offset: 3px;
 }
 
-#inbound-api-status[data-state="ready"],
+#mail-poll-status[data-state="ready"],
 #ingestion-audit-status[data-state="ready"] {
   color: var(--track);
 }
 
-#inbound-api-status[data-state="disabled"],
+#mail-poll-status[data-state="disabled"],
 #ingestion-audit-status[data-state="warning"] {
   color: var(--warning);
 }
