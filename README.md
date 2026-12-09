@@ -2,14 +2,14 @@
 
 `billett` turns SBB receipt emails into a personal journey log. It is an expense tracker for Swiss public transport and, at the same time, a way to reflect on your travels: every ticket becomes a line in a ledger, a route on a map, and part of your spend, distance, and time totals.
 
-The process is meant to be automatic and straightforward. Receipts arrive through email forwarding or a one-time import of your mail archive, parsing and route reconstruction happen in the background, and the dashboard answers at a glance what your travel cost and where it took you.
+The process is meant to be automatic and straightforward. Receipts arrive by polling your Gmail read-only or a one-time import of your mail archive, parsing and route reconstruction happen in the background, and the dashboard answers at a glance what your travel cost and where it took you.
 
-Everything runs self-hosted as one Go process with an embedded browser interface and a SQLite database. The repository includes a secured container deployment, automatic HTTPS through Caddy, a Cloudflare Email Worker adapter, historical MBOX import, data correction, verified backup and restore, and portable exports.
+Everything runs self-hosted as one Go process with an embedded browser interface and a SQLite database. The repository includes a secured container deployment, automatic HTTPS through Caddy, read-only Gmail polling, historical MBOX import, data correction, verified backup and restore, and portable exports.
 
 ## What it does
 
 - Parses German EasyRide receipts and route-based tickets from `Ihr Online-Kauf bei der SBB` emails.
-- Imports individual `.eml` files, Gmail Takeout MBOX archives, browser uploads, and authenticated inbound email deliveries.
+- Imports individual `.eml` files, Gmail Takeout MBOX archives, browser uploads, and receipts it polls from Gmail on a schedule.
 - Records every ingestion attempt with its parser version and outcome.
 - Deduplicates messages and individual tickets without losing the ingestion history.
 - Separates observed EasyRide journeys from purchased tickets whose actual use is unconfirmed.
@@ -60,7 +60,7 @@ The public deployment requires `BILLETT_AUTH_USERNAME` and `BILLETT_AUTH_PASSWOR
 
 ## Operate
 
-`GET /api/health` is intentionally unauthenticated so container and external health checks can use it. It reports the application version, SQLite schema version, database reachability, and whether authentication and inbound email are configured.
+`GET /api/health` is intentionally unauthenticated so container and external health checks can use it. It reports the application version, SQLite schema version, database reachability, whether authentication is configured, and the state of Gmail polling. It answers `503` when polling is configured but no pass has succeeded for four intervals (at least an hour), which usually means the Gmail grant was revoked.
 
 Back up while the service is online, copy the result off the host, and verify it:
 
@@ -81,6 +81,35 @@ docker compose up -d billett
 ```
 
 Schema migrations apply automatically on startup and only move forward, so create a verified backup before upgrading. Raw source emails are not retained unless `BILLETT_RAW_ARCHIVE_DIR` is set; when enabled, that directory contains personal data and belongs under the same backup, access, and deletion policy as the database.
+
+## Run on NixOS
+
+The repository is a Nix flake. It provides the `billett` package for x86_64-linux, aarch64-linux and aarch64-darwin, and a NixOS module that runs `billett serve` as a hardened systemd service with a dynamic user. Add it as an input of the system flake and import the module:
+
+```nix
+inputs.billett = {
+  url = "github:noaahh/billett";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+
+# in the host's modules
+imports = [ inputs.billett.nixosModules.default ];
+
+services.billett = {
+  enable = true;
+  environment.BILLETT_AUTH_USERNAME = "owner";
+  authPasswordFile = "/run/secrets/billett-auth-password";
+  gmail = {
+    clientIdFile = "/run/secrets/billett-gmail-client-id";
+    clientSecretFile = "/run/secrets/billett-gmail-client-secret";
+    refreshTokenFile = "/run/secrets/billett-gmail-refresh-token";
+  };
+};
+```
+
+The service listens on `127.0.0.1:8080` by default (`address`, `port`) and keeps its database at `/var/lib/billett/billett.sqlite`. Secret files reach it as systemd credentials, so they can stay readable by root only, as sops-nix and agenix leave them. `environment` holds non-secret settings and ends up in the Nix store; `environmentFile` takes `KEY=value` secrets without a file option, such as `GEOPS_API_KEY`. The service can write only below `/var/lib/billett`, so a raw archive directory has to live there too.
+
+`installCli = true` puts `billett` on the system path. Pass it `-db /var/lib/billett/billett.sqlite`. `billett backup` is safe while the service runs; stop the service before commands that write, such as `restore` or `import`, or files they create in the state directory end up owned by root.
 
 ## Run from source
 
@@ -110,27 +139,32 @@ billett import-mbox --report import-report.json Takeout/Mail/All\ mail.mbox
 
 The importer continues past unsupported messages, reports duplicates separately, and writes an optional machine-readable report. Run the same import again safely if a batch is interrupted.
 
-## Automatic email delivery
+## Automatic Gmail polling
 
-`deploy/cloudflare-email-worker` contains an adapter for [Cloudflare Email Routing](https://developers.cloudflare.com/email-routing/). It accepts only the configured recipient and supported SBB subjects, then forwards the complete RFC 5322 message to `POST /api/inbound-email` with a bearer token.
+`billett serve` can poll a Gmail mailbox through the Gmail API with the read-only scope (`gmail.readonly`): it can read messages but never send, label, archive or delete them. Every pass searches for both receipt kinds from SBB senders over the lookback window, skips messages it already handled, and imports the rest. New journeys go straight to route matching.
 
-Generate a separate inbound secret:
+Polling starts when all three Gmail credentials are set. The setup is done once:
+
+1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the Gmail API.
+2. Configure the OAuth consent screen as External, add yourself as a user, and set the publishing status to In production. In Testing, Google expires refresh tokens after 7 days. As the only user of an unverified app you click through Google's "unverified app" warning once; verification is only needed for apps with more users.
+3. Create an OAuth client of type Desktop app and note its client ID and secret.
+4. On a machine with a browser, run the consent flow and store the refresh token it prints:
 
 ```sh
-openssl rand -hex 32
+BILLETT_GMAIL_CLIENT_ID=... BILLETT_GMAIL_CLIENT_SECRET=... billett gmail-auth
 ```
 
-Set it as `INBOUND_TOKEN` in `billett` and as the Worker secret `BILLETT_INBOUND_TOKEN`. Copy `deploy/cloudflare-email-worker/wrangler.toml.example` to `wrangler.toml`, configure the HTTPS inbound URL, recipient, and `ALLOWED_FROM_DOMAINS`, then deploy:
+Set `BILLETT_GMAIL_CLIENT_ID`, `BILLETT_GMAIL_CLIENT_SECRET` and `BILLETT_GMAIL_REFRESH_TOKEN` for the service. Each also reads from a file named by the same variable with a `_FILE` suffix.
+
+The grant lasts until you revoke billett under Third-party access in your Google account or change the account password, which revokes refresh tokens with Gmail scopes. Then run `billett gmail-auth` again and replace the refresh token.
+
+To import history, run one pass from a start date. It uses the same credentials and skips what is already imported; a running server queues the new journeys for route matching on its next pass:
 
 ```sh
-cd deploy/cloudflare-email-worker
-npx wrangler secret put BILLETT_INBOUND_TOKEN
-npx wrangler deploy
+billett fetch-gmail --since 2024-01-01
 ```
 
-For Gmail, configure forwarding filters for `subject:"EasyRide Kaufquittung"` and `subject:"Ihr Online-Kauf bei der SBB"`. Forwarding handles new mail. Use the MBOX importer for existing history.
-
-The Worker defaults to accepting receipt subjects only when the envelope sender is `sbb.ch` or one of its subdomains. This is an ingestion filter, not cryptographic sender authentication. Keep email-provider spam and DMARC checks enabled.
+The default search is `from:sbb.ch {subject:"EasyRide Kaufquittung" subject:"Ihr Online-Kauf bei der SBB"}`; `BILLETT_GMAIL_QUERY` replaces it. Spam and trash are never searched.
 
 ## Commands
 
@@ -138,6 +172,8 @@ The Worker defaults to accepting receipt subjects only when the envelope sender 
 billett serve
 billett import receipt.eml [...]
 billett import-mbox --report report.json mail.mbox
+billett gmail-auth
+billett fetch-gmail --since 2024-01-01
 billett backup --output backup.sqlite
 billett restore --from backup.sqlite --replace
 billett export --format json|csv|geojson --output FILE
@@ -156,9 +192,14 @@ Every database command accepts `-db`. The `BILLETT_DB` environment variable prov
 | `BILLETT_ADDR` | `127.0.0.1:8080` | HTTP listen address |
 | `BILLETT_DB` | `./data/billett.sqlite` | SQLite database path |
 | `BILLETT_AUTH_USERNAME` | empty | Dashboard and management API user |
-| `BILLETT_AUTH_PASSWORD` | empty | Dashboard and management API password |
+| `BILLETT_AUTH_PASSWORD` | empty | Dashboard and management API password (or `BILLETT_AUTH_PASSWORD_FILE`) |
 | `BILLETT_RAW_ARCHIVE_DIR` | empty | Optional private raw email archive |
-| `INBOUND_TOKEN` | empty | Bearer token for inbound email delivery |
+| `BILLETT_GMAIL_CLIENT_ID` | empty | OAuth Desktop app client ID for Gmail polling |
+| `BILLETT_GMAIL_CLIENT_SECRET` | empty | OAuth client secret |
+| `BILLETT_GMAIL_REFRESH_TOKEN` | empty | Refresh token from `billett gmail-auth` |
+| `BILLETT_GMAIL_INTERVAL` | `15m` | Time between polling passes |
+| `BILLETT_GMAIL_LOOKBACK` | `720h` | How far back each pass searches |
+| `BILLETT_GMAIL_QUERY` | SBB receipts | Gmail search for receipt messages |
 | `GEOPS_API_KEY` | empty | Optional personal geOps routing key |
 | `OSRM_URL` | public OSRM demo endpoint | Road geometry service |
 | `OVERPASS_URL` | `https://overpass.osm.ch/api/interpreter` | Rail geometry service |
@@ -167,7 +208,7 @@ Every database command accepts `-db`. The `BILLETT_DB` environment variable prov
 
 ## External service boundary
 
-The application, database, parser, and dashboard are self-hosted. Depending on configuration, email delivery and route reconstruction use Cloudflare, `transport.opendata.ch`, OSRM, Overpass, geOps, OpenStreetMap tiles, and the Leaflet assets served by `unpkg.com`.
+The application, database, parser, and dashboard are self-hosted. Depending on configuration, Gmail polling and route reconstruction use the Gmail API, `transport.opendata.ch`, OSRM, Overpass, geOps, OpenStreetMap tiles, and the Leaflet assets served by `unpkg.com`.
 
 The default OSRM endpoint is a public demonstration service. Point `OSRM_URL` and `OVERPASS_URL` at services you operate when you need a controlled availability or privacy boundary. Route matching sends the origin, destination, date, validity time, and scheduled stop coordinates to the configured providers.
 
@@ -176,8 +217,9 @@ The default OSRM endpoint is a public demonstration service. Point `OSRM_URL` an
 ```sh
 go test ./...
 go vet ./...
-node --test deploy/cloudflare-email-worker/src/index.test.js
 docker build --tag billett:dev .
+nix flake check
+nix fmt
 ```
 
 Released under the [MIT License](LICENSE).

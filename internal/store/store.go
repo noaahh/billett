@@ -22,7 +22,7 @@ type Store struct {
 	path string
 }
 
-const CurrentSchemaVersion = 3
+const CurrentSchemaVersion = 4
 
 func Open(path string) (*Store, error) {
 	if path == "" {
@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		{version: 1, name: "initial schema", apply: s.migrateInitialSchema},
 		{version: 2, name: "journey evidence and provenance", apply: s.migrateJourneyEvidence},
 		{version: 3, name: "ingestion audit ledger", apply: s.migrateIngestionLedger},
+		{version: 4, name: "polled mail ledger", apply: s.migratePolledMessages},
 	}
 	for _, migration := range migrations {
 		var applied int
@@ -228,6 +229,25 @@ CREATE INDEX IF NOT EXISTS journeys_ingestion_id_idx ON journeys(ingestion_id);
 `)
 	if err != nil {
 		return fmt.Errorf("create ingestion ledger: %w", err)
+	}
+	return nil
+}
+
+// migratePolledMessages records which mailbox messages a poller has already
+// handed to ingestion. Re-importing a known message would rewrite its
+// ingestion status to "duplicate", so the poller skips these instead.
+func (s *Store) migratePolledMessages(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS polled_messages (
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    ingestion_id TEXT NOT NULL DEFAULT '',
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (source, external_id)
+);
+`)
+	if err != nil {
+		return fmt.Errorf("create polled mail ledger: %w", err)
 	}
 	return nil
 }
@@ -399,6 +419,22 @@ WHERE route_status IN ('pending', 'matching')
 		return fmt.Errorf("requeue incomplete routes: %w", err)
 	}
 	return nil
+}
+
+// QueuePendingRoutes queues journeys that were stored without being queued,
+// such as those a command-line import wrote while the server was running.
+func (s *Store) QueuePendingRoutes(ctx context.Context) (int64, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	result, err := s.db.ExecContext(ctx, `
+UPDATE journeys
+SET route_status = 'queued', route_progress = 0,
+    route_progress_message = 'Waiting for route matcher', updated_at = ?
+WHERE route_status = 'pending'
+`, now)
+	if err != nil {
+		return 0, fmt.Errorf("queue pending routes: %w", err)
+	}
+	return result.RowsAffected()
 }
 
 func (s *Store) ClaimNextRoute(ctx context.Context) (model.Journey, bool, error) {
