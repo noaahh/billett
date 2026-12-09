@@ -25,7 +25,7 @@ const elements = {
   ledgerDirection: document.querySelector("#ledger-direction"),
   clearLedgerFilters: document.querySelector("#clear-ledger-filters"),
   emptyReset: document.querySelector("#empty-reset"),
-  inboundAPIStatus: document.querySelector("#inbound-api-status"),
+  mailPollStatus: document.querySelector("#mail-poll-status"),
   ingestionAuditStatus: document.querySelector("#ingestion-audit-status"),
   journeyDialog: document.querySelector("#journey-dialog"),
   journeyForm: document.querySelector("#journey-form"),
@@ -199,14 +199,32 @@ document.addEventListener("keydown", (event) => {
   elements.ledgerSearch.select();
 });
 
+function showMailPolling(polling) {
+  const status = elements.mailPollStatus;
+  status.title = polling.lastError || "";
+  if (!polling.configured) {
+    status.textContent = "polling off";
+    status.dataset.state = "disabled";
+  } else if (!polling.healthy) {
+    status.textContent = "polling failing, see logs";
+    status.dataset.state = "disabled";
+  } else if (polling.lastSuccessAt) {
+    const checked = new Date(polling.lastSuccessAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    status.textContent = polling.lastError ? `last checked ${checked}, last try failed` : `checked ${checked}`;
+    status.dataset.state = polling.lastError ? "disabled" : "ready";
+  } else {
+    status.textContent = polling.lastError ? "first poll failed" : "starting";
+    status.dataset.state = polling.lastError ? "disabled" : "checking";
+  }
+}
+
 async function loadIngestionStatus() {
   try {
     const response = await fetch("/api/health");
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error || "Could not load ingestion status");
-    const configured = result.inboundEmailConfigured === true;
-    elements.inboundAPIStatus.textContent = configured ? "enabled" : "disabled (set INBOUND_TOKEN)";
-    elements.inboundAPIStatus.dataset.state = configured ? "ready" : "disabled";
+    // A 503 still carries the polling state, which says why.
+    if (!result.mailPolling) throw new Error(result.error || "Could not load ingestion status");
+    showMailPolling(result.mailPolling);
     const auditResponse = await fetch("/api/ingestions");
     const audit = await auditResponse.json();
     if (!auditResponse.ok) throw new Error(audit.error || "Could not load import audit");
@@ -214,8 +232,8 @@ async function loadIngestionStatus() {
     elements.ingestionAuditStatus.textContent = `${audit.summary?.journeys || 0} imported, ${rejected} need review`;
     elements.ingestionAuditStatus.dataset.state = rejected > 0 ? "warning" : "ready";
   } catch (_error) {
-    elements.inboundAPIStatus.textContent = "status unavailable";
-    elements.inboundAPIStatus.dataset.state = "disabled";
+    elements.mailPollStatus.textContent = "status unavailable";
+    elements.mailPollStatus.dataset.state = "disabled";
     elements.ingestionAuditStatus.textContent = "import audit unavailable";
     elements.ingestionAuditStatus.dataset.state = "warning";
   }

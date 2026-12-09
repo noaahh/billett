@@ -13,9 +13,11 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"billett/internal/ingest"
+	"billett/internal/mailpoll"
 	"billett/internal/model"
 	"billett/internal/routes"
 	"billett/internal/store"
@@ -28,29 +30,47 @@ type Server struct {
 	store        *store.Store
 	ingester     *ingest.Service
 	matcher      routeMatcher
-	inboundToken string
 	authUsername string
 	authPassword string
 	version      string
 	logger       *log.Logger
 	web          http.Handler
 	routeWake    chan struct{}
+	mailPoller   mailPoller
+	pollInterval time.Duration
+	pollMu       sync.Mutex
+	poll         pollStatus
 }
 
 type Config struct {
-	InboundToken  string
 	AuthUsername  string
 	AuthPassword  string
 	RawArchiveDir string
 	Version       string
+	// MailPoller, when set, runs every MailPollInterval while the server
+	// does, so new journeys reach the route worker right away.
+	MailPoller       mailPoller
+	MailPollInterval time.Duration
+}
+
+type mailPoller interface {
+	Poll(context.Context) (mailpoll.Report, error)
+}
+
+type pollStatus struct {
+	startedAt     time.Time
+	lastAttemptAt time.Time
+	lastSuccessAt time.Time
+	lastError     string
+	lastReport    mailpoll.Report
 }
 
 type routeMatcher interface {
 	MatchWithProgress(context.Context, model.Journey, routes.ProgressFunc) (model.RouteUpdate, error)
 }
 
-func New(store *store.Store, matcher routeMatcher, inboundToken string, logger *log.Logger) (*Server, error) {
-	return NewWithConfig(store, matcher, Config{InboundToken: inboundToken}, logger)
+func New(store *store.Store, matcher routeMatcher, logger *log.Logger) (*Server, error) {
+	return NewWithConfig(store, matcher, Config{}, logger)
 }
 
 func NewWithConfig(database *store.Store, matcher routeMatcher, config Config, logger *log.Logger) (*Server, error) {
@@ -60,6 +80,9 @@ func NewWithConfig(database *store.Store, matcher routeMatcher, config Config, l
 	if config.Version == "" {
 		config.Version = "dev"
 	}
+	if config.MailPoller != nil && config.MailPollInterval <= 0 {
+		return nil, fmt.Errorf("mail polling needs a positive interval")
+	}
 	staticFiles, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, fmt.Errorf("open embedded web files: %w", err)
@@ -68,13 +91,14 @@ func NewWithConfig(database *store.Store, matcher routeMatcher, config Config, l
 		store:        database,
 		ingester:     &ingest.Service{Store: database, RawArchiveDir: config.RawArchiveDir},
 		matcher:      matcher,
-		inboundToken: config.InboundToken,
 		authUsername: config.AuthUsername,
 		authPassword: config.AuthPassword,
 		version:      config.Version,
 		logger:       logger,
 		web:          http.FileServer(http.FS(staticFiles)),
 		routeWake:    make(chan struct{}, 1),
+		mailPoller:   config.MailPoller,
+		pollInterval: config.MailPollInterval,
 	}, nil
 }
 
@@ -84,13 +108,98 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	go s.runRouteWorker(ctx)
 	s.wakeRouteWorker()
+	if s.mailPoller != nil {
+		s.pollMu.Lock()
+		s.poll.startedAt = time.Now()
+		s.pollMu.Unlock()
+		go s.runMailPoller(ctx)
+	}
 	return nil
+}
+
+func (s *Server) runMailPoller(ctx context.Context) {
+	ticker := time.NewTicker(s.pollInterval)
+	defer ticker.Stop()
+	for {
+		s.pollMail(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *Server) pollMail(ctx context.Context) {
+	report, err := s.mailPoller.Poll(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	s.pollMu.Lock()
+	s.poll.lastAttemptAt = now
+	s.poll.lastReport = report
+	if err != nil {
+		s.poll.lastError = err.Error()
+	} else {
+		s.poll.lastError = ""
+		s.poll.lastSuccessAt = now
+	}
+	s.pollMu.Unlock()
+	if err != nil {
+		s.logger.Printf("mail poll: %v", err)
+	}
+	if report.New > 0 {
+		s.logger.Printf("mail poll: %d new message(s), %d journey(s) created, %d need review",
+			report.New, report.Journeys, report.Rejected)
+	}
+	// Also picks up journeys a command-line import stored meanwhile.
+	queued, queueErr := s.store.QueuePendingRoutes(ctx)
+	if queueErr != nil {
+		s.logger.Printf("queue pending routes: %v", queueErr)
+	}
+	if queued > 0 {
+		s.wakeRouteWorker()
+	}
+}
+
+// mailPollHealth reports the poller's state. Polling counts as stale when no
+// pass succeeded for four intervals (at least an hour): typically a revoked
+// Gmail grant, which needs `billett gmail-auth` again.
+func (s *Server) mailPollHealth() (map[string]any, bool) {
+	if s.mailPoller == nil {
+		return map[string]any{"configured": false}, true
+	}
+	s.pollMu.Lock()
+	status := s.poll
+	s.pollMu.Unlock()
+	staleAfter := max(4*s.pollInterval, time.Hour)
+	reference := status.lastSuccessAt
+	if reference.IsZero() {
+		reference = status.startedAt
+	}
+	healthy := reference.IsZero() || time.Since(reference) <= staleAfter
+	result := map[string]any{
+		"configured": true,
+		"interval":   s.pollInterval.String(),
+		"healthy":    healthy,
+		"lastReport": status.lastReport,
+	}
+	if !status.lastAttemptAt.IsZero() {
+		result["lastAttemptAt"] = status.lastAttemptAt.UTC().Format(time.RFC3339)
+	}
+	if !status.lastSuccessAt.IsZero() {
+		result["lastSuccessAt"] = status.lastSuccessAt.UTC().Format(time.RFC3339)
+	}
+	if status.lastError != "" {
+		result["lastError"] = status.lastError
+	}
+	return result, healthy
 }
 
 func (s *Server) Handler() http.Handler {
 	public := http.NewServeMux()
 	public.HandleFunc("GET /api/health", s.health)
-	public.HandleFunc("POST /api/inbound-email", s.importInbound)
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/journeys", s.listJourneys)
 	protected.HandleFunc("PATCH /api/journeys/{id}", s.patchJourney)
@@ -113,12 +222,17 @@ func (s *Server) health(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusServiceUnavailable, err)
 		return
 	}
-	writeJSON(writer, http.StatusOK, map[string]any{
-		"ok":                     true,
-		"inboundEmailConfigured": s.inboundToken != "",
-		"authenticationEnabled":  s.authUsername != "",
-		"schemaVersion":          schemaVersion,
-		"version":                s.version,
+	mailPolling, pollingHealthy := s.mailPollHealth()
+	status := http.StatusOK
+	if !pollingHealthy {
+		status = http.StatusServiceUnavailable
+	}
+	writeJSON(writer, status, map[string]any{
+		"ok":                    pollingHealthy,
+		"mailPolling":           mailPolling,
+		"authenticationEnabled": s.authUsername != "",
+		"schemaVersion":         schemaVersion,
+		"version":               s.version,
 	})
 }
 
@@ -149,30 +263,6 @@ func (s *Server) importUpload(writer http.ResponseWriter, request *http.Request)
 		return
 	}
 	s.ingest(writer, request, raw, path.Base(header.Filename), "browser")
-}
-
-func (s *Server) importInbound(writer http.ResponseWriter, request *http.Request) {
-	if s.inboundToken == "" {
-		writeError(writer, http.StatusServiceUnavailable, fmt.Errorf("INBOUND_TOKEN is not configured"))
-		return
-	}
-	expected := "Bearer " + s.inboundToken
-	provided := request.Header.Get("Authorization")
-	if len(expected) != len(provided) || subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) != 1 {
-		writeError(writer, http.StatusUnauthorized, fmt.Errorf("invalid inbound token"))
-		return
-	}
-	request.Body = http.MaxBytesReader(writer, request.Body, ingest.MaxMessageBytes)
-	raw, err := io.ReadAll(request.Body)
-	if err != nil {
-		writeError(writer, http.StatusBadRequest, fmt.Errorf("read inbound email: %w", err))
-		return
-	}
-	filename := request.Header.Get("X-Email-Filename")
-	if filename == "" {
-		filename = "inbound.eml"
-	}
-	s.ingest(writer, request, raw, path.Base(filename), "inbound")
 }
 
 func (s *Server) ingest(writer http.ResponseWriter, request *http.Request, raw []byte, filename, sourceKind string) {

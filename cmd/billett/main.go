@@ -39,6 +39,10 @@ func main() {
 		err = importEmails(os.Args[2:])
 	case "import-mbox":
 		err = importMBOX(os.Args[2:])
+	case "gmail-auth":
+		err = gmailAuth(os.Args[2:])
+	case "fetch-gmail":
+		err = fetchGmail(os.Args[2:])
 	case "backup":
 		err = backupDatabase(os.Args[2:])
 	case "restore":
@@ -85,17 +89,30 @@ func serve(arguments []string, logger *log.Logger) error {
 	matcher.OverpassURL = envOr("OVERPASS_URL", matcher.OverpassURL)
 	matcher.Cache = database
 	authUsername := os.Getenv("BILLETT_AUTH_USERNAME")
-	authPassword := os.Getenv("BILLETT_AUTH_PASSWORD")
+	authPassword, err := envOrFile("BILLETT_AUTH_PASSWORD")
+	if err != nil {
+		return err
+	}
 	if err := validateListenSecurity(*address, authUsername, authPassword); err != nil {
 		return err
 	}
-	app, err := httpapp.NewWithConfig(database, matcher, httpapp.Config{
-		InboundToken:  os.Getenv("INBOUND_TOKEN"),
+	rawArchiveDir := os.Getenv("BILLETT_RAW_ARCHIVE_DIR")
+	poller, pollInterval, err := newGmailPoller(database, &ingest.Service{Store: database, RawArchiveDir: rawArchiveDir})
+	if err != nil {
+		return err
+	}
+	config := httpapp.Config{
 		AuthUsername:  authUsername,
 		AuthPassword:  authPassword,
-		RawArchiveDir: os.Getenv("BILLETT_RAW_ARCHIVE_DIR"),
+		RawArchiveDir: rawArchiveDir,
 		Version:       version,
-	}, logger)
+	}
+	// A nil *mailpoll.Poller in the interface field would read as configured.
+	if poller != nil {
+		config.MailPoller = poller
+		config.MailPollInterval = pollInterval
+	}
+	app, err := httpapp.NewWithConfig(database, matcher, config, logger)
 	if err != nil {
 		return err
 	}
@@ -119,6 +136,9 @@ func serve(arguments []string, logger *log.Logger) error {
 	}()
 	logger.Printf("listening on http://%s", *address)
 	logger.Printf("database %s", *databasePath)
+	if poller != nil {
+		logger.Printf("polling Gmail every %s", pollInterval)
+	}
 	select {
 	case err := <-serverErrors:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -289,6 +309,8 @@ func usage() {
   billett serve [-addr 127.0.0.1:8080] [-db ./data/billett.sqlite]
   billett import [-db ./data/billett.sqlite] [--raw-archive DIR] receipt.eml [...]
   billett import-mbox [-db ./data/billett.sqlite] [--raw-archive DIR] [--report FILE] mail.mbox
+  billett gmail-auth
+  billett fetch-gmail [-db ./data/billett.sqlite] [--raw-archive DIR] [--since 2024-01-01]
   billett backup [-db ./data/billett.sqlite] --output backup.sqlite
   billett restore [-db ./data/billett.sqlite] --from backup.sqlite [--replace]
   billett export [-db ./data/billett.sqlite] --format json|csv|geojson --output FILE
