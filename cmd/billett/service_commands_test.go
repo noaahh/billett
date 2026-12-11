@@ -105,3 +105,42 @@ func TestListenSecurityRequiresCompleteCredentialsOutsideLoopback(t *testing.T) 
 		t.Fatal(err)
 	}
 }
+
+func TestRequeueRoutesCommand(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "billett.sqlite")
+	database, err := store.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journey, _, err := database.InsertJourney(context.Background(), model.Journey{
+		SourceHash: "requeue-command", EmailSubject: "EasyRide Kaufquittung",
+		JourneyDate: "2026-11-29", OriginName: "Baden, Stein", DestinationName: "Aarau",
+		ValidFrom: "2026-11-29T10:08:00+01:00", ValidTo: "2026-11-29T10:58:00+01:00",
+		Currency: "CHF", RouteStatus: "pending",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.UpdateRoute(context.Background(), journey.ID, model.RouteUpdate{Status: "error", Summary: "transport API returned no route candidates"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := requeueRoutes([]string{"-db", databasePath}); err != nil {
+		t.Fatal(err)
+	}
+	database, err = store.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	stored, err := database.GetJourney(context.Background(), journey.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.RouteStatus != "queued" {
+		t.Fatalf("route status: got %q, want queued", stored.RouteStatus)
+	}
+}

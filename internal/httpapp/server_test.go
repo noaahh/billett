@@ -442,3 +442,71 @@ func uploadEmail(t *testing.T, handler http.Handler, raw []byte) *httptest.Respo
 	handler.ServeHTTP(response, request)
 	return response
 }
+
+func TestRequeueRoutesQueuesFailedRoutesOnce(t *testing.T) {
+	ctx := context.Background()
+	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	rawError := `transport API returned 400 Bad Request: {"errors":[{"message":"The router answered 400: {\"error\":\"query time 2026-11-29 09:08 is outside of loaded timetable window [2026-12-03 00:00, 2027-05-03 00:00[\"}"}]}`
+	for index := range 2 {
+		journey, _, err := database.InsertJourney(ctx, model.Journey{
+			SourceHash: fmt.Sprintf("failed-%d", index), EmailSubject: "EasyRide Kaufquittung",
+			JourneyDate: "2026-11-29", OriginName: "Baden, Stein", DestinationName: "Aarau",
+			ValidFrom: "2026-11-29T10:08:00+01:00", ValidTo: "2026-11-29T10:58:00+01:00",
+			Currency: "CHF", RouteStatus: "pending",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.UpdateRoute(ctx, journey.ID, model.RouteUpdate{Status: "error", Summary: rawError}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app, err := NewWithConfig(database, routes.NewMatcher(""), Config{
+		AuthUsername: "owner", AuthPassword: "strong-password",
+	}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := app.Handler()
+
+	listRequest := httptest.NewRequest(http.MethodGet, "/api/journeys", nil)
+	listRequest.SetBasicAuth("owner", "strong-password")
+	listResponse := httptest.NewRecorder()
+	handler.ServeHTTP(listResponse, listRequest)
+	var listed struct {
+		Journeys []model.Journey `json:"journeys"`
+	}
+	if err := json.Unmarshal(listResponse.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Journeys) != 2 || listed.Journeys[0].RouteFailure != "Timetable for this date is not published" || listed.Journeys[0].RouteSummary != rawError {
+		t.Fatalf("listed failure: %+v", listed.Journeys)
+	}
+
+	requeue := func(origin string) (int, map[string]any) {
+		request := httptest.NewRequest(http.MethodPost, "https://journeys.example.com/api/routes/requeue", nil)
+		request.Host = "journeys.example.com"
+		request.Header.Set("Origin", origin)
+		request.SetBasicAuth("owner", "strong-password")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		var result map[string]any
+		_ = json.Unmarshal(response.Body.Bytes(), &result)
+		return response.Code, result
+	}
+	if code, _ := requeue("https://attacker.example"); code != http.StatusForbidden {
+		t.Fatalf("cross-origin requeue: got %d, want %d", code, http.StatusForbidden)
+	}
+	code, first := requeue("https://journeys.example.com")
+	if code != http.StatusAccepted || first["queued"] != float64(2) || first["active"] != float64(2) {
+		t.Fatalf("first requeue: %d %v", code, first)
+	}
+	code, second := requeue("https://journeys.example.com")
+	if code != http.StatusAccepted || second["queued"] != float64(0) || second["active"] != float64(2) {
+		t.Fatalf("repeated requeue: %d %v", code, second)
+	}
+}

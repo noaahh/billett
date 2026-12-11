@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"billett/internal/model"
+	"billett/internal/routes"
 
 	_ "modernc.org/sqlite"
 )
@@ -456,6 +457,51 @@ WHERE route_status = 'pending'
 	return result.RowsAffected()
 }
 
+// Scopes for RequeueRoutes.
+const (
+	// RequeueFailed covers journeys whose route failed or was never built.
+	RequeueFailed = "failed"
+	// RequeueAll covers every journey, to rebuild routes after the matcher
+	// changed.
+	RequeueAll = "all"
+)
+
+// RequeueRoutes queues the journeys in scope for the background route worker
+// and returns how many it queued. Journeys already queued or matching stay as
+// they are, so a repeated call queues nothing new.
+func (s *Store) RequeueRoutes(ctx context.Context, scope string) (int64, error) {
+	condition := ""
+	switch scope {
+	case RequeueFailed:
+		condition = ` AND (route_status IN ('error', 'pending') OR route_geojson = '')`
+	case RequeueAll:
+	default:
+		return 0, fmt.Errorf("requeue scope must be %q or %q", RequeueFailed, RequeueAll)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	result, err := s.db.ExecContext(ctx, `
+UPDATE journeys
+SET route_status = 'queued', route_progress = 0,
+    route_progress_message = 'Waiting for route matcher', updated_at = ?
+WHERE route_status NOT IN ('queued', 'matching')`+condition, now)
+	if err != nil {
+		return 0, fmt.Errorf("requeue routes: %w", err)
+	}
+	return result.RowsAffected()
+}
+
+// ActiveRoutes counts journeys waiting for or in route matching.
+func (s *Store) ActiveRoutes(ctx context.Context) (int64, error) {
+	var count int64
+	err := s.db.QueryRowContext(ctx, `
+SELECT count(*) FROM journeys WHERE route_status IN ('queued', 'matching')
+`).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count active routes: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) ClaimNextRoute(ctx context.Context) (model.Journey, bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -609,6 +655,9 @@ func scanJourney(row scanner) (model.Journey, error) {
 	}
 	if routeGeoJSON != "" && json.Valid([]byte(routeGeoJSON)) {
 		journey.RouteGeoJSON = json.RawMessage(routeGeoJSON)
+	}
+	if journey.RouteStatus == "error" {
+		journey.RouteFailure = routes.DescribeFailure(journey.RouteSummary)
 	}
 	return journey, nil
 }

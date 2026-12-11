@@ -110,6 +110,36 @@ func backupDatabase(arguments []string) error {
 	return nil
 }
 
+// requeueRoutes marks routes for rebuilding. A running server's route worker
+// picks them up within a minute; otherwise the next start does.
+func requeueRoutes(arguments []string) error {
+	flags := flag.NewFlagSet("requeue-routes", flag.ContinueOnError)
+	databasePath := flags.String("db", envOr("BILLETT_DB", "./data/billett.sqlite"), "SQLite database path")
+	all := flags.Bool("all", false, "requeue every route, not only failed and never-built ones")
+	if err := flags.Parse(arguments); err != nil {
+		return err
+	}
+	scope := store.RequeueFailed
+	if *all {
+		scope = store.RequeueAll
+	}
+	database, err := store.Open(*databasePath)
+	if err != nil {
+		return err
+	}
+	defer database.Close()
+	queued, err := database.RequeueRoutes(context.Background(), scope)
+	if err != nil {
+		return err
+	}
+	active, err := database.ActiveRoutes(context.Background())
+	if err != nil {
+		return err
+	}
+	fmt.Printf("queued=%d waiting=%d\n", queued, active)
+	return nil
+}
+
 func restoreDatabase(arguments []string) error {
 	flags := flag.NewFlagSet("restore", flag.ContinueOnError)
 	databasePath := flags.String("db", envOr("BILLETT_DB", "./data/billett.sqlite"), "SQLite database path")

@@ -30,7 +30,9 @@ An EasyRide receipt is treated as evidence of an observed journey. A normal tick
 
 Dashboard journey, distance, duration, mode, and map metrics include only confirmed journeys. Spend includes purchased tickets, including unconfirmed tickets.
 
-Route reconstruction is analytical metadata, not proof that a journey occurred. When an old timetable date is unavailable, `billett` reuses an existing local route for the same corridor or uses current timetable topology. These results are marked as estimated and retain a route data version.
+Route reconstruction is analytical metadata, not proof that a journey occurred. `transport.opendata.ch` only answers for the timetable period it has loaded, which moves at every December timetable change, so a date before or after it has no timetable. For such a date, and for any journey older than three months whose lookup fails, `billett` reuses an existing local route for the same corridor or uses current timetable topology. These results are marked as estimated and retain a route data version. A ticket without a recorded departure is looked up at noon, or at the start of its validity when noon lies outside it, and a connection departing well outside the validity window is never chosen.
+
+A failed route shows a short reason in the dashboard and as `routeFailure` in `GET /api/journeys`; the provider's raw answer stays in `routeSummary`.
 
 ## Start with Docker Compose
 
@@ -79,6 +81,8 @@ docker compose cp ./backups/billett-20260808T120000Z.sqlite billett:/data/restor
 docker compose run --rm billett restore --from /data/restore.sqlite --replace
 docker compose up -d billett
 ```
+
+To rebuild every route that failed or was never built, use "Rebuild failed routes" above the journey table, `POST /api/routes/requeue`, or `billett requeue-routes`. Each only queues the journeys for the background route worker and leaves journeys already waiting alone, so repeating it is harmless. `?scope=all` and `-all` queue every journey instead, for example after a matcher fix. A running server picks up routes the command queued within a minute.
 
 Schema migrations apply automatically on startup and only move forward, so create a verified backup before upgrading. Once Gmail is connected from the dashboard, the database and its backups hold the Gmail refresh token, so keep backups as private as the secrets themselves. Raw source emails are not retained unless `BILLETT_RAW_ARCHIVE_DIR` is set; when enabled, that directory contains personal data and belongs under the same backup, access, and deletion policy as the database.
 
@@ -207,6 +211,7 @@ billett gmail-auth
 billett fetch-gmail --since 2024-01-01
 billett backup --output backup.sqlite
 billett restore --from backup.sqlite --replace
+billett requeue-routes [-all]
 billett export --format json|csv|geojson --output FILE
 billett verify-database file.sqlite
 billett smoke-route

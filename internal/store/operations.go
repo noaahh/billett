@@ -305,19 +305,19 @@ func (s *Store) DeleteJourney(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *Store) FindComparableRoute(ctx context.Context, origin, destination string) (model.RouteUpdate, bool, error) {
+func (s *Store) FindComparableRoute(ctx context.Context, excludeID, origin, destination string) (model.RouteUpdate, bool, error) {
 	var update model.RouteUpdate
 	var geoJSON string
 	var timeEstimated bool
 	err := s.db.QueryRowContext(ctx, `
 SELECT route_confidence, route_summary, route_geojson, route_data_version, route_time_estimated
 FROM journeys
-WHERE lower(origin_name) = lower(?) AND lower(destination_name) = lower(?)
+WHERE id <> ? AND lower(origin_name) = lower(?) AND lower(destination_name) = lower(?)
   AND route_geojson <> '' AND route_status IN ('matched', 'ambiguous', 'estimated')
 ORDER BY CASE route_status WHEN 'matched' THEN 0 WHEN 'ambiguous' THEN 1 ELSE 2 END,
          route_confidence DESC, journey_date DESC
 LIMIT 1
-`, strings.TrimSpace(origin), strings.TrimSpace(destination)).Scan(
+`, excludeID, strings.TrimSpace(origin), strings.TrimSpace(destination)).Scan(
 		&update.Confidence, &update.Summary, &geoJSON, &update.DataVersion, &timeEstimated,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
