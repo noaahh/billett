@@ -510,3 +510,90 @@ func TestRequeueRoutesQueuesFailedRoutesOnce(t *testing.T) {
 		t.Fatalf("repeated requeue: %d %v", code, second)
 	}
 }
+
+// fakeReparser stands in for the Gmail poller's reparse pass.
+type fakeReparser struct {
+	fakeMailPoller
+	since []time.Time
+}
+
+func (p *fakeReparser) Poll(context.Context) (mailpoll.Report, error) {
+	return mailpoll.Report{}, nil
+}
+
+func (p *fakeReparser) ReparseSince(_ context.Context, since time.Time) (mailpoll.Report, error) {
+	p.since = append(p.since, since)
+	return mailpoll.Report{Matched: 3, Reparsed: 3, Updated: 2, Requeued: 1}, nil
+}
+
+func TestReparseEndpointIsGuardedAndRunsThePass(t *testing.T) {
+	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	reparser := &fakeReparser{}
+	app, err := NewWithConfig(database, routes.NewMatcher(""), Config{
+		AuthUsername: "owner", AuthPassword: "strong-password",
+		MailPoller: reparser, MailPollInterval: time.Hour,
+	}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := app.Handler()
+	post := func(target, origin string, authenticated bool) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "https://journeys.example.com"+target, nil)
+		request.Host = "journeys.example.com"
+		if origin != "" {
+			request.Header.Set("Origin", origin)
+		}
+		if authenticated {
+			request.SetBasicAuth("owner", "strong-password")
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	if response := post("/api/gmail/reparse?since=2026-01-01", "", false); response.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated: got %d", response.Code)
+	}
+	if response := post("/api/gmail/reparse?since=2026-01-01", "https://attacker.example", true); response.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin: got %d", response.Code)
+	}
+	if response := post("/api/gmail/reparse", "", true); response.Code != http.StatusBadRequest {
+		t.Fatalf("without since: got %d", response.Code)
+	}
+	if len(reparser.since) != 0 {
+		t.Fatalf("a refused request ran the pass: %v", reparser.since)
+	}
+	response := post("/api/gmail/reparse?since=2026-01-01", "", true)
+	if response.Code != http.StatusOK {
+		t.Fatalf("reparse: got %d: %s", response.Code, response.Body.String())
+	}
+	var result struct {
+		Report mailpoll.Report `json:"report"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Report.Updated != 2 || len(reparser.since) != 1 || reparser.since[0].Format("2006-01-02") != "2026-01-01" {
+		t.Fatalf("reparse result %s, since %v", response.Body.String(), reparser.since)
+	}
+}
+
+func TestReparseEndpointNeedsGmail(t *testing.T) {
+	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	app, err := New(database, routes.NewMatcher(""), log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	app.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/gmail/reparse?since=2026-01-01", nil))
+	if response.Code != http.StatusConflict {
+		t.Fatalf("got %d: %s", response.Code, response.Body.String())
+	}
+}

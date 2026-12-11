@@ -47,7 +47,7 @@ type GeometryCache interface {
 // the journey being matched, whose own earlier route may be the wrong one
 // being replaced.
 type ComparableRouteStore interface {
-	FindComparableRoute(ctx context.Context, excludeID, origin, destination string) (model.RouteUpdate, bool, error)
+	FindComparableRoute(ctx context.Context, excludeID, origin, destination string, via []string) (model.RouteUpdate, bool, error)
 }
 
 type ProgressFunc func(percent int, message string)
@@ -70,6 +70,9 @@ func (m *Matcher) Match(ctx context.Context, journey model.Journey) (model.Route
 }
 
 func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, progress ProgressFunc) (model.RouteUpdate, error) {
+	if journey.Coverage == model.CoverageNetwork {
+		return model.RouteUpdate{}, errNoFixedRoute
+	}
 	reportProgress(progress, 10, "Reading journey times")
 	validFrom, err := time.Parse(time.RFC3339, journey.ValidFrom)
 	if err != nil {
@@ -101,7 +104,7 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 	dataVersion := "transport.opendata.ch:" + matchTime.Format("2006-01-02")
 	if err != nil && needsTimetableFallback(err, matchTime, now) {
 		if comparableStore, ok := m.Cache.(ComparableRouteStore); ok {
-			if comparable, found, comparableErr := comparableStore.FindComparableRoute(ctx, journey.ID, journey.OriginName, journey.DestinationName); comparableErr == nil && found {
+			if comparable, found, comparableErr := comparableStore.FindComparableRoute(ctx, journey.ID, journey.OriginName, journey.DestinationName, journey.Via); comparableErr == nil && found {
 				comparable.Status = "estimated"
 				comparable.Provider = "local corridor history"
 				comparable.Confidence = math.Min(0.65, comparable.Confidence)
@@ -111,8 +114,28 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 				return comparable, nil
 			}
 		}
-		fallbackTime := fallbackReference(matchTime, now, err)
+		// When the router names its loaded window, look the journey up on the
+		// usable date nearest its time of year. The router has only some
+		// winter weeks loaded in winter, so a summer-only line has no trip on
+		// any of them; trying several would only find a detour, as on
+		// 2026-12-11, when it answered a summer cogwheel ride with a
+		// three-hour winter detour by bus and cable car. Without a trip,
+		// approximateWithoutTimetable says so below.
+		fallbackTime, seasonal := seasonalReference(matchTime, now, err)
+		if !seasonal {
+			fallbackTime = fallbackReference(matchTime, now, err)
+		}
 		fallback, fallbackConfidence, fallbackAmbiguous, fallbackErr := m.findConnection(ctx, journey, fallbackTime, fallbackTime, fallbackTime.Add(8*time.Hour), progress)
+		if noService(fallbackErr) {
+			// The loaded timetable has no trip between the two stations.
+			// Rather than fail with no explanation, draw the route from the
+			// stations' own coordinates and say what it is.
+			approximation, approximationErr := m.approximateWithoutTimetable(ctx, journey, fallbackTime, progress)
+			if approximationErr == nil {
+				return approximation, nil
+			}
+			return model.RouteUpdate{}, fmt.Errorf("%w; %w (tried %s): %v", err, errNoServiceInLoadedTimetable, fallbackTime.Format("2006-01-02"), approximationErr)
+		}
 		if fallbackErr != nil {
 			// Keep the original error first: it is the reason the journey's own
 			// date could not be matched, and the dashboard explains it.
@@ -265,9 +288,11 @@ func reportProgress(progress ProgressFunc, percent int, message string) {
 }
 
 var (
-	errNoCandidates         = errors.New("transport API returned no route candidates")
-	errNoConnectionInWindow = errors.New("transport API returned no connection within the journey's time window")
-	errStationNotFound      = errors.New("transport API found no station named")
+	errNoFixedRoute               = errors.New("ticket has no fixed route")
+	errNoServiceInLoadedTimetable = errors.New("no trip between these stations in the loaded timetable, as for a line that runs only in another season")
+	errNoCandidates               = errors.New("transport API returned no route candidates")
+	errNoConnectionInWindow       = errors.New("transport API returned no connection within the journey's time window")
+	errStationNotFound            = errors.New("transport API found no station named")
 )
 
 // TimetableWindowError is the router's refusal of a date outside the
@@ -322,6 +347,13 @@ func (m *Matcher) findConnection(
 ) (connection, float64, bool, error) {
 	reportProgress(progress, 15, "Finding timetable connections")
 	connections, err := m.fetchConnections(ctx, journey, reference)
+	if len(journey.Via) > 0 && errors.Is(err, errNoCandidates) {
+		// The via stations are a hint from the ticket. A name the router
+		// does not know empties the whole answer, so ask without them.
+		direct := journey
+		direct.Via = nil
+		connections, err = m.fetchConnections(ctx, direct, reference)
+	}
 	if err != nil {
 		return connection{}, 0, false, err
 	}
@@ -337,6 +369,9 @@ func (m *Matcher) fetchConnections(ctx context.Context, journey model.Journey, v
 	query := endpoint.Query()
 	query.Set("from", journey.OriginName)
 	query.Set("to", journey.DestinationName)
+	for _, via := range viaStations(journey.Via) {
+		query.Add("via[]", via)
+	}
 	query.Set("date", validFrom.Format("2006-01-02"))
 	query.Set("time", validFrom.Format("15:04"))
 	limit := m.NumberOfResults

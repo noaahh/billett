@@ -154,7 +154,8 @@ function ticketHint(app, journey) {
   }
   if (journey.orderNumber) {
     const siblings = all.filter((other) => other.id !== journey.id && other.orderNumber === journey.orderNumber);
-    const reverse = siblings.find((other) => other.originName === journey.destinationName && other.destinationName === journey.originName);
+    const reverse = J.isNetwork(journey) ? null : siblings.find((other) => !J.isNetwork(other)
+      && other.originName === journey.destinationName && other.destinationName === journey.originName);
     if (reverse) {
       const outward = `${journey.validFrom}${journey.id}` < `${reverse.validFrom}${reverse.id}`;
       return outward ? "Bought together with the return" : "Bought together with the outward trip";
@@ -163,6 +164,7 @@ function ticketHint(app, journey) {
   }
   const sameDay = all.find((other) => J.isObserved(other) && other.journeyDate === journey.journeyDate);
   if (sameDay) return `EasyRide ${J.routeName(sameDay)} that day`;
+  if (J.isNetwork(journey)) return "A pass without a fixed route, so it is never mapped";
   const corridor = [journey.originName, journey.destinationName].sort().join("|");
   const before = all.filter((other) => other.id !== journey.id && J.isConfirmed(other)
     && [other.originName, other.destinationName].sort().join("|") === corridor).length;

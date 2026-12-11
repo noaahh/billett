@@ -44,6 +44,12 @@ type Report struct {
 	Imported int `json:"imported"`
 	Journeys int `json:"journeys"`
 	Rejected int `json:"rejected"`
+	// Reparsed, Updated and Requeued count, for ReparseSince, the messages
+	// parsed again without error, the stored journeys that changed, and
+	// those whose route went back to route matching.
+	Reparsed int `json:"reparsed,omitempty"`
+	Updated  int `json:"updated,omitempty"`
+	Requeued int `json:"requeued,omitempty"`
 }
 
 // Poll runs one pass over the lookback window.
@@ -57,6 +63,19 @@ func (p *Poller) Poll(ctx context.Context) (Report, error) {
 // before that, such as a network error, ends the pass and the next pass
 // retries the message.
 func (p *Poller) PollSince(ctx context.Context, since time.Time) (Report, error) {
+	return p.pass(ctx, since, false)
+}
+
+// ReparseSince fetches every matching message received after since again,
+// handled before or not, and parses it with the current parser. Stored
+// journeys are updated in place and keep the owner's edits and
+// confirmations; see ingest.Service.Reparse. It is for after a parser fix,
+// when the mailbox is the only copy of the receipts.
+func (p *Poller) ReparseSince(ctx context.Context, since time.Time) (Report, error) {
+	return p.pass(ctx, since, true)
+}
+
+func (p *Poller) pass(ctx context.Context, since time.Time, reparse bool) (Report, error) {
 	var report Report
 	query := p.Query
 	if query == "" {
@@ -75,15 +94,24 @@ func (p *Poller) PollSince(ctx context.Context, since time.Time) (Report, error)
 		if err != nil {
 			return report, err
 		}
-		if seen {
+		if seen && !reparse {
 			continue
 		}
-		report.New++
+		if !seen {
+			report.New++
+		}
 		raw, err := p.Mailbox.Raw(ctx, id)
 		if err != nil {
 			return report, err
 		}
-		result, importErr := p.Ingester.Import(ctx, raw, ingest.Source{Kind: p.Source, Name: p.Source + "-" + id + ".eml"})
+		source := ingest.Source{Kind: p.Source, Name: p.Source + "-" + id + ".eml"}
+		var result ingest.Result
+		var importErr error
+		if reparse {
+			result, importErr = p.Ingester.Reparse(ctx, raw, source)
+		} else {
+			result, importErr = p.Ingester.Import(ctx, raw, source)
+		}
 		if result.Ingestion.ID == "" {
 			return report, fmt.Errorf("import %s message %s: %w", p.Source, id, importErr)
 		}
@@ -95,6 +123,11 @@ func (p *Poller) PollSince(ctx context.Context, since time.Time) (Report, error)
 			// pass would not change the outcome.
 			report.Rejected++
 			continue
+		}
+		if reparse {
+			report.Reparsed++
+			report.Updated += result.Updated
+			report.Requeued += result.Requeued
 		}
 		if result.Created > 0 {
 			report.Imported++

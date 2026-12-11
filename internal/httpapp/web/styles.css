@@ -178,6 +178,7 @@ table.j { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .j td.time { width: 150px; }
 .j td.time.pencil, .j td.dist.pencil, .j td.note.pencil { color: var(--pencil); }
 .j td.route { width: 100%; }
+.j td.route .via { font-size: 12.5px; white-space: nowrap; }
 .j td.ticket { color: var(--ink-2); }
 .j td.ticket .red { color: var(--pencil); }
 .j td.dist { width: 96px; }
@@ -193,7 +194,7 @@ table.j { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .j tr.unconf td.time, .j tr.unconf td.dist { color: var(--pencil); }
 .j tr.unconf td.route { color: var(--ink-2); }
 .j tr.excl td.time, .j tr.excl td.dist, .j tr.excl td.route, .j tr.excl td.ticket { color: var(--pencil); }
-.j tr.excl td.route span { text-decoration: line-through; text-decoration-color: #b9c2c5; }
+.j tr.excl td.route span:not(.via) { text-decoration: line-through; text-decoration-color: #b9c2c5; }
 .body.with-panel .j.log .ticket, .body.with-panel .j.log .note { display: none; }
 /* In Review the panel is a drawer over the list: the review table's fixed
    columns need the full width. */
