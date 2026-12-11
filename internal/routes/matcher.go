@@ -3,11 +3,13 @@ package routes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,6 +33,9 @@ type Matcher struct {
 	UserAgent       string
 	NumberOfResults int
 	Cache           GeometryCache
+	// Now is the clock that decides which timetable is current; nil means
+	// time.Now.
+	Now func() time.Time
 }
 
 type GeometryCache interface {
@@ -38,8 +43,11 @@ type GeometryCache interface {
 	PutRouteGeometry(context.Context, string, json.RawMessage, time.Duration) error
 }
 
+// ComparableRouteStore finds a stored route on the same corridor. It skips
+// the journey being matched, whose own earlier route may be the wrong one
+// being replaced.
 type ComparableRouteStore interface {
-	FindComparableRoute(context.Context, string, string) (model.RouteUpdate, bool, error)
+	FindComparableRoute(ctx context.Context, excludeID, origin, destination string) (model.RouteUpdate, bool, error)
 }
 
 type ProgressFunc func(percent int, message string)
@@ -81,16 +89,19 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 	matchTime := validFrom
 	timeEstimated := journey.TimeSource == "validity_window" || journey.TimeSource == "timetable_estimate"
 	if timeEstimated {
-		location := validFrom.Location()
-		matchTime = time.Date(validFrom.Year(), validFrom.Month(), validFrom.Day(), 12, 0, 0, 0, location)
+		matchTime = estimatedDeparture(validFrom, validTo)
 	}
-	reportProgress(progress, 15, "Finding timetable connections")
-	connections, err := m.fetchConnections(ctx, journey, matchTime)
+	now := time.Now()
+	if m.Now != nil {
+		now = m.Now()
+	}
+	selected, confidence, ambiguous, err := m.findConnection(ctx, journey, matchTime, validFrom, validTo, progress)
 	historicalApproximation := false
+	unpublishedTimetable := false
 	dataVersion := "transport.opendata.ch:" + matchTime.Format("2006-01-02")
-	if err != nil && matchTime.Before(time.Now().AddDate(0, -3, 0)) {
+	if err != nil && needsTimetableFallback(err, matchTime, now) {
 		if comparableStore, ok := m.Cache.(ComparableRouteStore); ok {
-			if comparable, found, comparableErr := comparableStore.FindComparableRoute(ctx, journey.OriginName, journey.DestinationName); comparableErr == nil && found {
+			if comparable, found, comparableErr := comparableStore.FindComparableRoute(ctx, journey.ID, journey.OriginName, journey.DestinationName); comparableErr == nil && found {
 				comparable.Status = "estimated"
 				comparable.Provider = "local corridor history"
 				comparable.Confidence = math.Min(0.65, comparable.Confidence)
@@ -100,21 +111,21 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 				return comparable, nil
 			}
 		}
-		fallbackTime := currentTimetableReference(matchTime, time.Now())
-		connections, err = m.fetchConnections(ctx, journey, fallbackTime)
-		if err == nil {
+		fallbackTime := fallbackReference(matchTime, now, err)
+		fallback, fallbackConfidence, fallbackAmbiguous, fallbackErr := m.findConnection(ctx, journey, fallbackTime, fallbackTime, fallbackTime.Add(8*time.Hour), progress)
+		if fallbackErr != nil {
+			// Keep the original error first: it is the reason the journey's own
+			// date could not be matched, and the dashboard explains it.
+			err = fmt.Errorf("%w; current timetable fallback also failed: %v", err, fallbackErr)
+		} else {
+			unpublishedTimetable = !matchTime.Before(now.AddDate(0, -3, 0))
+			selected, confidence, ambiguous, err = fallback, fallbackConfidence, fallbackAmbiguous, nil
 			matchTime = fallbackTime
-			validTo = fallbackTime.Add(8 * time.Hour)
 			historicalApproximation = true
 			timeEstimated = true
 			dataVersion = "current-timetable:" + fallbackTime.Format("2006-01-02")
 		}
 	}
-	if err != nil {
-		return model.RouteUpdate{}, err
-	}
-	reportProgress(progress, 30, "Selecting the closest connection")
-	selected, confidence, ambiguous, err := selectConnection(connections, matchTime, validTo)
 	if err != nil {
 		return model.RouteUpdate{}, err
 	}
@@ -158,6 +169,9 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 	if historicalApproximation {
 		status = "estimated"
 		summary = "Approximate historical route using current timetable topology"
+		if unpublishedTimetable {
+			summary = "Timetable for this date is not published; route uses current timetable topology"
+		}
 		provider = "current timetable topology approximation + " + provider
 	}
 	encoded, err := json.Marshal(geoJSON)
@@ -190,8 +204,55 @@ func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, 
 	}, nil
 }
 
+// estimatedDeparture picks the lookup time for a journey whose receipt holds
+// no departure time. Noon suits a ticket valid all day, but a ticket valid for
+// two hours in the evening was not used at noon, so the time stays inside the
+// validity window.
+func estimatedDeparture(validFrom, validTo time.Time) time.Time {
+	noon := time.Date(validFrom.Year(), validFrom.Month(), validFrom.Day(), 12, 0, 0, 0, validFrom.Location())
+	if noon.Before(validFrom) || noon.After(validTo) {
+		return validFrom
+	}
+	return noon
+}
+
+// needsTimetableFallback tells whether a failed lookup should fall back to
+// local corridor history or the current timetable. The upstream router loads
+// only the current timetable period, which moves at every December timetable
+// change, so a date outside it fails whatever the journey's age; older
+// journeys fall back on any error, as before.
+func needsTimetableFallback(err error, matchTime, now time.Time) bool {
+	var windowErr *TimetableWindowError
+	if errors.As(err, &windowErr) || errors.Is(err, errNoConnectionInWindow) || errors.Is(err, errNoCandidates) {
+		return true
+	}
+	return matchTime.Before(now.AddDate(0, -3, 0))
+}
+
+// fallbackReference picks a date in the loaded timetable on the original
+// weekday and at the original time of day.
+func fallbackReference(original, now time.Time, cause error) time.Time {
+	reference := currentTimetableReference(original, now)
+	var windowErr *TimetableWindowError
+	if !errors.As(cause, &windowErr) || windowErr.WindowStart.IsZero() {
+		return reference
+	}
+	// On 2026-12-11 the router answered queries for 2026-12-03, the first day
+	// of its window, with connections of the next day, so stay a day inside.
+	first := windowErr.WindowStart.AddDate(0, 0, 1)
+	last := windowErr.WindowEnd.AddDate(0, 0, -1)
+	if reference.Before(first) || !reference.Before(last) {
+		reference = sameWeekdayOnOrAfter(original, first)
+	}
+	return reference
+}
+
 func currentTimetableReference(original, now time.Time) time.Time {
-	reference := now.In(original.Location()).AddDate(0, 0, 7)
+	return sameWeekdayOnOrAfter(original, now.AddDate(0, 0, 7))
+}
+
+func sameWeekdayOnOrAfter(original, earliest time.Time) time.Time {
+	reference := earliest.In(original.Location())
 	daysUntilWeekday := (int(original.Weekday()) - int(reference.Weekday()) + 7) % 7
 	reference = reference.AddDate(0, 0, daysUntilWeekday)
 	return time.Date(reference.Year(), reference.Month(), reference.Day(), original.Hour(), original.Minute(), 0, 0, original.Location())
@@ -201,6 +262,71 @@ func reportProgress(progress ProgressFunc, percent int, message string) {
 	if progress != nil {
 		progress(percent, message)
 	}
+}
+
+var (
+	errNoCandidates         = errors.New("transport API returned no route candidates")
+	errNoConnectionInWindow = errors.New("transport API returned no connection within the journey's time window")
+	errStationNotFound      = errors.New("transport API found no station named")
+)
+
+// TimetableWindowError is the router's refusal of a date outside the
+// timetable period it has loaded. The window is zero when the message did not
+// have the expected shape.
+type TimetableWindowError struct {
+	Status      string
+	Body        string
+	QueryTime   time.Time
+	WindowStart time.Time
+	WindowEnd   time.Time
+}
+
+func (e *TimetableWindowError) Error() string {
+	return fmt.Sprintf("transport API returned %s: %s", e.Status, e.Body)
+}
+
+const timetableWindowMarker = "outside of loaded timetable window"
+
+// The router reports times in UTC: a query for 12:00 in Zurich in December
+// comes back as 11:00.
+var timetableWindowPattern = regexp.MustCompile(`query time (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) is outside of loaded timetable window \[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}), (\d{4}-\d{2}-\d{2} \d{2}:\d{2})\[`)
+
+func parseTimetableWindowError(status, body string) *TimetableWindowError {
+	result := &TimetableWindowError{Status: status, Body: body}
+	matches := timetableWindowPattern.FindStringSubmatch(body)
+	if len(matches) != 4 {
+		return result
+	}
+	var parsed [3]time.Time
+	for index, value := range matches[1:] {
+		instant, err := time.ParseInLocation("2006-01-02 15:04", value, time.UTC)
+		if err != nil {
+			return result
+		}
+		parsed[index] = instant
+	}
+	if !parsed[2].After(parsed[1]) {
+		return result
+	}
+	result.QueryTime, result.WindowStart, result.WindowEnd = parsed[0], parsed[1], parsed[2]
+	return result
+}
+
+// findConnection looks up connections from reference and selects the one
+// that fits the journey's time window.
+func (m *Matcher) findConnection(
+	ctx context.Context,
+	journey model.Journey,
+	reference, windowStart, windowEnd time.Time,
+	progress ProgressFunc,
+) (connection, float64, bool, error) {
+	reportProgress(progress, 15, "Finding timetable connections")
+	connections, err := m.fetchConnections(ctx, journey, reference)
+	if err != nil {
+		return connection{}, 0, false, err
+	}
+	reportProgress(progress, 30, "Selecting the closest connection")
+	return selectConnection(connections, reference, windowStart, windowEnd)
 }
 
 func (m *Matcher) fetchConnections(ctx context.Context, journey model.Journey, validFrom time.Time) ([]connection, error) {
@@ -232,41 +358,75 @@ func (m *Matcher) fetchConnections(ctx context.Context, journey model.Journey, v
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
-		return nil, fmt.Errorf("transport API returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+		detail := strings.TrimSpace(string(body))
+		if strings.Contains(detail, timetableWindowMarker) {
+			return nil, parseTimetableWindowError(response.Status, detail)
+		}
+		return nil, fmt.Errorf("transport API returned %s: %s", response.Status, detail)
 	}
 	var payload struct {
 		Connections []connection `json:"connections"`
+		From        *station     `json:"from"`
+		To          *station     `json:"to"`
 	}
 	if err := json.NewDecoder(response.Body).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode transport API response: %w", err)
 	}
 	if len(payload.Connections) == 0 {
-		return nil, fmt.Errorf("transport API returned no route candidates")
+		// An unknown station comes back as an empty answer with a null
+		// station, which no other date would fix.
+		if payload.From == nil && payload.To != nil {
+			return nil, fmt.Errorf("%w %q", errStationNotFound, journey.OriginName)
+		}
+		if payload.To == nil && payload.From != nil {
+			return nil, fmt.Errorf("%w %q", errStationNotFound, journey.DestinationName)
+		}
+		return nil, errNoCandidates
 	}
 	return payload.Connections, nil
 }
 
-func selectConnection(connections []connection, validFrom, validTo time.Time) (connection, float64, bool, error) {
+// candidateSlack is how far outside the journey's time window a departure
+// may lie. Scores reach zero at the same distance from the reference.
+const candidateSlack = 90 * time.Minute
+
+// selectConnection scores candidates by their distance from reference and
+// drops those departing well outside the window. The router answers a date
+// without trips, such as the first day of a new timetable, with connections
+// of the next morning instead of an error; picking one of them put a 04:59
+// train on a ticket valid from 20:37 to 22:37.
+func selectConnection(connections []connection, reference, windowStart, windowEnd time.Time) (connection, float64, bool, error) {
 	type scored struct {
 		connection connection
 		score      float64
 	}
+	earliest := windowStart.Add(-candidateSlack)
+	latest := windowEnd.Add(candidateSlack)
 	items := make([]scored, 0, len(connections))
+	usable := 0
 	for _, candidate := range connections {
 		departure, depErr := parseAPITime(candidate.From.Departure)
 		arrival, arrErr := parseAPITime(candidate.To.Arrival)
 		if depErr != nil || arrErr != nil {
 			continue
 		}
-		delta := math.Abs(departure.Sub(validFrom).Minutes())
-		score := math.Max(0, 1-delta/90)
-		if !departure.Before(validFrom.Add(-5*time.Minute)) && !arrival.After(validTo.Add(15*time.Minute)) {
+		usable++
+		if departure.Before(earliest) || departure.After(latest) {
+			continue
+		}
+		delta := math.Abs(departure.Sub(reference).Minutes())
+		score := math.Max(0, 1-delta/candidateSlack.Minutes())
+		if !departure.Before(reference.Add(-5*time.Minute)) && !arrival.After(windowEnd.Add(15*time.Minute)) {
 			score = math.Min(1, score+0.05)
 		}
 		items = append(items, scored{connection: candidate, score: score})
 	}
-	if len(items) == 0 {
+	if usable == 0 {
 		return connection{}, 0, false, fmt.Errorf("transport API candidates had no usable timestamps")
+	}
+	if len(items) == 0 {
+		return connection{}, 0, false, fmt.Errorf("%w (%s to %s)", errNoConnectionInWindow,
+			windowStart.Format("2006-01-02 15:04"), windowEnd.Format("2006-01-02 15:04"))
 	}
 	sort.SliceStable(items, func(left, right int) bool { return items[left].score > items[right].score })
 	ambiguous := items[0].score < 0.75

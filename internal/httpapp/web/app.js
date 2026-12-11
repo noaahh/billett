@@ -27,6 +27,7 @@ const elements = {
   emptyReset: document.querySelector("#empty-reset"),
   mailPollStatus: document.querySelector("#mail-poll-status"),
   gmailConnect: document.querySelector("#gmail-connect"),
+  rebuildFailed: document.querySelector("#rebuild-failed"),
   ingestionAuditStatus: document.querySelector("#ingestion-audit-status"),
   journeyDialog: document.querySelector("#journey-dialog"),
   journeyForm: document.querySelector("#journey-form"),
@@ -45,6 +46,7 @@ let statusTimer = null;
 let loadingJourneys = false;
 let hasFitMap = false;
 let dataFingerprint = "";
+let requeueInFlight = false;
 const ledgerState = {
   query: "",
   status: "all",
@@ -201,6 +203,45 @@ document.addEventListener("keydown", (event) => {
 });
 
 elements.gmailConnect.addEventListener("click", connectGmail);
+elements.rebuildFailed.addEventListener("click", rebuildFailedRoutes);
+
+// Mirrors the server's "failed" requeue scope, so the count on the button is
+// what one click queues.
+function needsRouteRebuild(journey) {
+  if (activeRouteStatuses.has(journey.routeStatus)) return false;
+  return journey.routeStatus === "error" || journey.routeStatus === "pending" || !journey.routeGeojson;
+}
+
+function renderRebuildAction() {
+  const failed = journeyData.filter(needsRouteRebuild).length;
+  const button = elements.rebuildFailed;
+  button.hidden = failed === 0;
+  button.disabled = requeueInFlight;
+  button.textContent = `Rebuild ${failed} failed ${failed === 1 ? "route" : "routes"}`;
+}
+
+async function rebuildFailedRoutes() {
+  if (requeueInFlight) return;
+  requeueInFlight = true;
+  renderRebuildAction();
+  try {
+    // The server leaves journeys that already wait alone, so a repeated
+    // request queues nothing twice.
+    const response = await fetch("/api/routes/requeue?scope=failed", { method: "POST" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not queue the failed routes");
+    const queued = result.queued || 0;
+    setStatus(queued > 0
+      ? `Queued ${queued} ${queued === 1 ? "route" : "routes"}; ${result.active} waiting or in progress.`
+      : `No failed routes to queue; ${result.active} waiting or in progress.`, "working");
+    await loadJourneys();
+  } catch (error) {
+    setStatus(error.message, "error");
+  } finally {
+    requeueInFlight = false;
+    renderRebuildAction();
+  }
+}
 
 // The consent callback lands back here with the outcome in the query.
 function showGmailConsentOutcome() {
@@ -332,6 +373,7 @@ function renderDashboard(options = {}) {
   renderMatchingPanel(visibleJourneys);
   renderMap(visibleJourneys, options.fitMap === true);
   renderJourneyLedger(visibleJourneys);
+  renderRebuildAction();
   scheduleRefresh(journeyData.some((journey) => activeRouteStatuses.has(journey.routeStatus)));
 }
 
@@ -739,7 +781,7 @@ function buildJourneyRow(journey) {
   row.tabIndex = 0;
   row.setAttribute("aria-label", `Show route details for ${journey.originName} to ${journey.destinationName} on the map`);
   row.addEventListener("click", (event) => {
-    if (event.target.closest("button")) return;
+    if (event.target.closest("button, details")) return;
     revealJourneyFromLedger(journey.id);
   });
   row.addEventListener("keydown", (event) => {
@@ -844,6 +886,7 @@ function journeySearchText(journey) {
     journey.travelClass,
     journey.routeProvider,
     journey.routeSummary,
+    journey.routeFailure,
   ].filter(Boolean).join(" ").toLocaleLowerCase("de-CH");
 }
 
@@ -926,7 +969,7 @@ function routeStatusCell(journey) {
     label.textContent = journey.occurrenceStatus === "unconfirmed"
       ? "Planned route · trip unconfirmed"
       : journey.routeStatus === "estimated"
-        ? "Mapped · historical estimate"
+        ? "Mapped · estimated route"
         : (journey.routeStatus === "ambiguous" ? "Mapped · check timing" : "Mapped");
     let detailText = journey.routeSummary || `${Math.round(journey.routeConfidence * 100)}% confidence`;
     if (journey.routeCacheHits) detailText += ` · ${journey.routeCacheHits} cached`;
@@ -936,7 +979,12 @@ function routeStatusCell(journey) {
   } else if (journey.routeStatus === "error") {
     symbol.classList.add("is-error");
     label.textContent = "Route failed";
-    cell.append(statusDetail(journey.routeSummary || "The route provider could not reconstruct this journey."));
+    const reason = statusDetail(journey.routeFailure || "The route provider could not reconstruct this journey.");
+    cell.append(reason);
+    if (journey.routeSummary && journey.routeSummary !== journey.routeFailure) {
+      reason.title = journey.routeSummary;
+      cell.append(rawDetail(journey.routeSummary));
+    }
     actions.append(routeButton(journey, "Retry route"));
   } else {
     label.textContent = "Not mapped";
@@ -1114,6 +1162,18 @@ function progressTrack(percent, className = "progress-track") {
   fill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
   track.append(fill);
   return track;
+}
+
+// The provider's raw answer stays one click away for diagnosis.
+function rawDetail(value) {
+  const disclosure = document.createElement("details");
+  disclosure.className = "raw-detail";
+  const summary = document.createElement("summary");
+  summary.textContent = "Provider detail";
+  const text = document.createElement("code");
+  text.textContent = value;
+  disclosure.append(summary, text);
+  return disclosure;
 }
 
 function statusDetail(value) {

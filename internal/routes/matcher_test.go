@@ -234,10 +234,11 @@ func TestMatcherFallsBackToCurrentTopologyForOldTimetable(t *testing.T) {
 		requests++
 		body := `{"connections":[]}`
 		if requests == 2 {
-			body = testConnectionResponse
-			if request.URL.Query().Get("date") == "2024-07-01" {
+			date := request.URL.Query().Get("date")
+			if date == "2024-07-01" {
 				t.Fatal("fallback reused the unavailable historical date")
 			}
+			body = strings.ReplaceAll(testConnectionResponse, "2026-07-01", date)
 		}
 		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: http.Header{},
 			Body: io.NopCloser(strings.NewReader(body)), Request: request}, nil

@@ -15,6 +15,7 @@
   --body-font: "Helvetica Neue", Helvetica, Arial, system-ui, sans-serif;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --status-bar-height: 30px;
   font-family: var(--body-font);
   color: var(--ink);
   background: var(--canvas);
@@ -28,6 +29,8 @@
 body {
   min-width: 320px;
   margin: 0;
+  /* Room for the fixed status bar, so it never covers the last table row. */
+  padding-bottom: calc(var(--status-bar-height) + env(safe-area-inset-bottom, 0px));
   background: var(--canvas);
 }
 
@@ -740,6 +743,11 @@ main {
   font-size: 0.64rem;
 }
 
+.ledger-heading .link-button {
+  margin-left: 8px;
+  font-size: inherit;
+}
+
 .ledger-filters {
   display: flex;
   align-items: center;
@@ -960,6 +968,24 @@ tbody tr:last-child td {
   background: var(--signal);
 }
 
+.raw-detail {
+  margin-top: 3px;
+  color: var(--ink-soft);
+  font-size: 0.62rem;
+}
+
+.raw-detail summary {
+  cursor: pointer;
+}
+
+.raw-detail code {
+  display: block;
+  max-width: 320px;
+  margin-top: 3px;
+  overflow-wrap: anywhere;
+  font-family: var(--data-font);
+}
+
 .row-progress {
   height: 3px;
   margin-top: 6px;
@@ -1127,7 +1153,7 @@ tbody tr:last-child td {
   position: fixed;
   z-index: 1500;
   right: 16px;
-  bottom: 16px;
+  bottom: calc(var(--status-bar-height) + env(safe-area-inset-bottom, 0px) + 12px);
   width: min(380px, calc(100% - 32px));
   border-left: 4px solid var(--signal);
   padding: 12px 15px;
@@ -1171,6 +1197,38 @@ footer {
   color: var(--ink-soft);
   font-family: var(--data-font);
   font-size: 0.62rem;
+}
+
+/* The page footer is a one-line status bar that stays in view, so Gmail and
+   import state, and Reconnect Gmail, never scroll away. The journey dialog's
+   footer keeps the plain footer rule above. */
+body > footer {
+  position: fixed;
+  z-index: 1100;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  flex-wrap: nowrap;
+  align-items: center;
+  min-height: var(--status-bar-height);
+  padding: 0 clamp(14px, 2.5vw, 32px) env(safe-area-inset-bottom, 0px);
+  background: var(--paper);
+  white-space: nowrap;
+}
+
+body > footer > span {
+  flex: 0 0 auto;
+}
+
+body > footer > .ingest-line {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+body > footer > .ingest-line::-webkit-scrollbar {
+  display: none;
 }
 
 .ingest-line a,
@@ -1437,6 +1495,17 @@ footer {
   footer {
     flex-direction: column;
     padding: 14px 12px 22px;
+  }
+
+  /* On a phone the bar keeps one line: the storage note goes, and the
+     status line scrolls sideways rather than wrapping. */
+  body > footer {
+    flex-direction: row;
+    padding: 0 12px env(safe-area-inset-bottom, 0px);
+  }
+
+  body > footer > span:first-child {
+    display: none;
   }
 }
 

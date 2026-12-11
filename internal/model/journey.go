@@ -41,6 +41,10 @@ type Journey struct {
 	RouteTimeEstimated   bool            `json:"routeTimeEstimated"`
 	CreatedAt            string          `json:"createdAt"`
 	UpdatedAt            string          `json:"updatedAt"`
+	// RouteFailure names a failed route's cause for people; RouteSummary
+	// keeps the stored error with the provider's raw answer. Derived on read,
+	// never stored.
+	RouteFailure string `json:"routeFailure,omitempty"`
 }
 
 type RouteUpdate struct {
