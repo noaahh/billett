@@ -47,6 +47,8 @@ func main() {
 		err = backupDatabase(os.Args[2:])
 	case "restore":
 		err = restoreDatabase(os.Args[2:])
+	case "requeue-routes":
+		err = requeueRoutes(os.Args[2:])
 	case "export":
 		err = exportJourneys(os.Args[2:])
 	case "verify-database":
@@ -318,6 +320,7 @@ func usage() {
   billett fetch-gmail [-db ./data/billett.sqlite] [--raw-archive DIR] [--since 2024-01-01]
   billett backup [-db ./data/billett.sqlite] --output backup.sqlite
   billett restore [-db ./data/billett.sqlite] --from backup.sqlite [--replace]
+  billett requeue-routes [-db ./data/billett.sqlite] [-all]
   billett export [-db ./data/billett.sqlite] --format json|csv|geojson --output FILE
   billett verify-database file.sqlite
   billett smoke-route [-from Bern] [-to "Zürich HB"]

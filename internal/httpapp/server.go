@@ -286,6 +286,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/import", s.importUpload)
 	protected.HandleFunc("GET /api/ingestions", s.listIngestions)
 	protected.HandleFunc("POST /api/journeys/{id}/match-route", s.matchRoute)
+	protected.HandleFunc("POST /api/routes/requeue", s.requeueRoutes)
 	protected.HandleFunc("POST /api/gmail/connect", s.beginGmailConsent)
 	protected.HandleFunc("GET "+gmail.CallbackPath, s.finishGmailConsent)
 	protected.HandleFunc("/", s.serveWeb)
@@ -442,6 +443,30 @@ func (s *Server) matchRoute(writer http.ResponseWriter, request *http.Request) {
 	writeJSON(writer, http.StatusAccepted, map[string]any{"journey": journey})
 }
 
+// requeueRoutes queues failed and never-built routes, or every route with
+// scope=all, for the background worker and answers right away. Journeys
+// already waiting are left alone, so a second click queues nothing new.
+func (s *Server) requeueRoutes(writer http.ResponseWriter, request *http.Request) {
+	scope := request.URL.Query().Get("scope")
+	if scope == "" {
+		scope = store.RequeueFailed
+	}
+	queued, err := s.store.RequeueRoutes(request.Context(), scope)
+	if err != nil {
+		writeError(writer, http.StatusBadRequest, err)
+		return
+	}
+	if queued > 0 {
+		s.wakeRouteWorker()
+	}
+	active, err := s.store.ActiveRoutes(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(writer, http.StatusAccepted, map[string]any{"scope": scope, "queued": queued, "active": active})
+}
+
 func (s *Server) wakeRouteWorker() {
 	select {
 	case s.routeWake <- struct{}{}:
@@ -466,10 +491,13 @@ func (s *Server) runRouteWorker(ctx context.Context) {
 			continue
 		}
 		if !found {
+			// The minute timer picks up routes that `billett requeue-routes`
+			// queued from another process, which cannot wake this worker.
 			select {
 			case <-ctx.Done():
 				return
 			case <-s.routeWake:
+			case <-time.After(routeIdleRecheck):
 			}
 			continue
 		}
@@ -487,6 +515,8 @@ func (s *Server) runRouteWorker(ctx context.Context) {
 		}
 	}
 }
+
+const routeIdleRecheck = time.Minute
 
 func failedRouteUpdate(routeErr error) model.RouteUpdate {
 	return model.RouteUpdate{
