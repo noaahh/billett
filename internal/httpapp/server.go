@@ -42,6 +42,9 @@ type Server struct {
 	mailPoller   mailPoller
 	pollInterval time.Duration
 	pollWake     chan struct{}
+	// mailMu keeps a reparse and a scheduled poll from fetching the same
+	// messages at once.
+	mailMu       sync.Mutex
 	pollMu       sync.Mutex
 	poll         pollStatus
 	gmailGrants  gmailGrants
@@ -67,6 +70,11 @@ type Config struct {
 
 type mailPoller interface {
 	Poll(context.Context) (mailpoll.Report, error)
+}
+
+// mailReparser parses mail handled before again; *mailpoll.Poller is one.
+type mailReparser interface {
+	ReparseSince(context.Context, time.Time) (mailpoll.Report, error)
 }
 
 type gmailGrants interface {
@@ -161,7 +169,9 @@ func (s *Server) wakeMailPoller() {
 }
 
 func (s *Server) pollMail(ctx context.Context) {
+	s.mailMu.Lock()
 	report, err := s.mailPoller.Poll(ctx)
+	s.mailMu.Unlock()
 	if ctx.Err() != nil {
 		return
 	}
@@ -290,6 +300,7 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("GET /api/ingestions", s.listIngestions)
 	protected.HandleFunc("POST /api/journeys/{id}/match-route", s.matchRoute)
 	protected.HandleFunc("POST /api/routes/requeue", s.requeueRoutes)
+	protected.HandleFunc("POST /api/gmail/reparse", s.reparseMail)
 	protected.HandleFunc("POST /api/gmail/connect", s.beginGmailConsent)
 	protected.HandleFunc("POST /api/gmail/poll", s.checkGmailNow)
 	protected.HandleFunc("GET "+gmail.CallbackPath, s.finishGmailConsent)
@@ -498,6 +509,10 @@ func (s *Server) matchRoute(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	journey, err := s.store.QueueRoute(request.Context(), id)
+	if errors.Is(err, store.ErrNoFixedRoute) {
+		writeError(writer, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		writeError(writer, http.StatusInternalServerError, err)
 		return
@@ -528,6 +543,39 @@ func (s *Server) requeueRoutes(writer http.ResponseWriter, request *http.Request
 		return
 	}
 	writeJSON(writer, http.StatusAccepted, map[string]any{"scope": scope, "queued": queued, "active": active})
+}
+
+// reparseMail fetches every receipt received on or after ?since=YYYY-MM-DD
+// from Gmail again and parses it with the current parser, updating stored
+// journeys in place and keeping the owner's edits and confirmations. It runs
+// inside the service because the service holds the Gmail grant; changed
+// routes go to the route worker. It answers when the pass is done.
+func (s *Server) reparseMail(writer http.ResponseWriter, request *http.Request) {
+	reparser, ok := s.mailPoller.(mailReparser)
+	if !ok {
+		writeError(writer, http.StatusConflict, fmt.Errorf("Gmail polling is not configured"))
+		return
+	}
+	since, err := time.Parse("2006-01-02", request.URL.Query().Get("since"))
+	if err != nil {
+		writeError(writer, http.StatusBadRequest, fmt.Errorf("since must be the date of the oldest receipt to parse again, as YYYY-MM-DD"))
+		return
+	}
+	// A mailbox of a few hundred receipts takes longer than the server's
+	// write timeout.
+	_ = http.NewResponseController(writer).SetWriteDeadline(time.Now().Add(30 * time.Minute))
+	s.mailMu.Lock()
+	report, err := reparser.ReparseSince(request.Context(), since)
+	s.mailMu.Unlock()
+	if report.Requeued > 0 || report.Journeys > 0 {
+		s.queuePendingRoutes(request.Context())
+		s.wakeRouteWorker()
+	}
+	if err != nil {
+		writeJSON(writer, http.StatusBadGateway, map[string]any{"error": err.Error(), "report": report})
+		return
+	}
+	writeJSON(writer, http.StatusOK, map[string]any{"since": since.Format("2006-01-02"), "report": report})
 }
 
 func (s *Server) wakeRouteWorker() {

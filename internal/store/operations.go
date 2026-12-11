@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -263,24 +264,36 @@ func (s *Store) PatchJourneys(ctx context.Context, updates []model.JourneyUpdate
 			}
 			return nil, fmt.Errorf("journey %s: %w", update.ID, err)
 		}
-		if routeInputsChanged(current, next) {
+		next.EditedFields = editedFields(current, next)
+		switch {
+		case routeInputsChanged(current, next) && next.Coverage != model.CoverageNetwork:
 			_, err = tx.ExecContext(ctx, `
 UPDATE journeys
-SET journey_date = ?, origin_name = ?, destination_name = ?, valid_from = ?, valid_to = ?,
-    occurrence_status = ?, time_source = ?, notes = ?,
+SET journey_date = ?, origin_name = ?, destination_name = ?, via = ?, valid_from = ?, valid_to = ?,
+    occurrence_status = ?, time_source = ?, notes = ?, edited_fields = ?,
     route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', route_geojson = '',
     route_provider = '', route_summary = '', route_confidence = 0,
     route_data_version = '', updated_at = ?
 WHERE id = ?
-`, next.JourneyDate, next.OriginName, next.DestinationName, next.ValidFrom,
-				next.ValidTo, next.OccurrenceStatus, next.TimeSource, next.Notes, now, update.ID)
-		} else {
+`, next.JourneyDate, next.OriginName, next.DestinationName, encodeList(next.Via), next.ValidFrom,
+				next.ValidTo, next.OccurrenceStatus, next.TimeSource, next.Notes,
+				encodeList(next.EditedFields), now, update.ID)
+		case routeInputsChanged(current, next):
+			// A ticket without a fixed route has no route to rebuild.
 			_, err = tx.ExecContext(ctx, `
 UPDATE journeys
-SET occurrence_status = ?, notes = ?, updated_at = ?
+SET journey_date = ?, valid_from = ?, valid_to = ?, occurrence_status = ?, time_source = ?,
+    notes = ?, edited_fields = ?, updated_at = ?
 WHERE id = ?
-`, next.OccurrenceStatus, next.Notes, now, update.ID)
+`, next.JourneyDate, next.ValidFrom, next.ValidTo, next.OccurrenceStatus, next.TimeSource,
+				next.Notes, encodeList(next.EditedFields), now, update.ID)
+		default:
+			_, err = tx.ExecContext(ctx, `
+UPDATE journeys
+SET occurrence_status = ?, notes = ?, edited_fields = ?, updated_at = ?
+WHERE id = ?
+`, next.OccurrenceStatus, next.Notes, encodeList(next.EditedFields), now, update.ID)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("update journey %s: %w", update.ID, err)
@@ -306,6 +319,7 @@ func routeInputsChanged(before, after model.Journey) bool {
 	return before.JourneyDate != after.JourneyDate ||
 		before.OriginName != after.OriginName ||
 		before.DestinationName != after.DestinationName ||
+		!slices.Equal(before.Via, after.Via) ||
 		before.TimeSource != after.TimeSource ||
 		!sameInstant(before.ValidFrom, after.ValidFrom) ||
 		!sameInstant(before.ValidTo, after.ValidTo)
@@ -335,8 +349,27 @@ func applyJourneyPatch(journey model.Journey, patch model.JourneyPatch) (model.J
 	if patch.DestinationName != nil {
 		journey.DestinationName = strings.TrimSpace(*patch.DestinationName)
 	}
-	if journey.OriginName == "" || journey.DestinationName == "" {
+	if patch.Via != nil {
+		journey.Via = nil
+		for _, station := range *patch.Via {
+			if station = strings.TrimSpace(station); station != "" {
+				journey.Via = append(journey.Via, station)
+			}
+		}
+	}
+	if journey.Coverage == model.CoverageNetwork {
+		if journey.OriginName != "" || journey.DestinationName != "" || len(journey.Via) > 0 {
+			return model.Journey{}, fmt.Errorf("%s is valid without a fixed route and takes no stations", journey.FareProduct)
+		}
+	} else if journey.OriginName == "" || journey.DestinationName == "" {
 		return model.Journey{}, fmt.Errorf("originName and destinationName are required")
+	}
+	// Only a patch that touches the stations answers for them: a row an
+	// older parser stored with a wrong station can still be confirmed.
+	if patch.OriginName != nil || patch.DestinationName != nil || patch.Via != nil {
+		if err := journey.ValidateStations(); err != nil {
+			return model.Journey{}, err
+		}
 	}
 	if patch.ValidFrom != nil {
 		journey.ValidFrom = *patch.ValidFrom
@@ -374,6 +407,28 @@ func applyJourneyPatch(journey model.Journey, patch model.JourneyPatch) (model.J
 	return journey, nil
 }
 
+// editedFields adds the fields a patch changed to those the owner edited
+// before, so parsing the email again keeps them. A field sent with its
+// current value is not an edit.
+func editedFields(before, after model.Journey) []string {
+	fields := slices.Clone(before.EditedFields)
+	mark := func(field string, changed bool) {
+		if changed && !slices.Contains(fields, field) {
+			fields = append(fields, field)
+		}
+	}
+	mark(fieldJourneyDate, before.JourneyDate != after.JourneyDate)
+	mark(fieldOriginName, before.OriginName != after.OriginName)
+	mark(fieldDestinationName, before.DestinationName != after.DestinationName)
+	mark(fieldVia, !slices.Equal(before.Via, after.Via))
+	mark(fieldValidFrom, !sameInstant(before.ValidFrom, after.ValidFrom))
+	mark(fieldValidTo, !sameInstant(before.ValidTo, after.ValidTo))
+	mark(fieldTimeSource, before.TimeSource != after.TimeSource)
+	mark(fieldOccurrence, before.OccurrenceStatus != after.OccurrenceStatus)
+	mark(fieldNotes, before.Notes != after.Notes)
+	return fields
+}
+
 func (s *Store) DeleteJourney(ctx context.Context, id string) error {
 	result, err := s.db.ExecContext(ctx, `DELETE FROM journeys WHERE id = ?`, id)
 	if err != nil {
@@ -389,7 +444,10 @@ func (s *Store) DeleteJourney(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *Store) FindComparableRoute(ctx context.Context, excludeID, origin, destination string) (model.RouteUpdate, bool, error) {
+// FindComparableRoute finds a stored route on the same corridor: the same
+// origin, destination and via stations, since a ticket via another station
+// takes another line.
+func (s *Store) FindComparableRoute(ctx context.Context, excludeID, origin, destination string, via []string) (model.RouteUpdate, bool, error) {
 	var update model.RouteUpdate
 	var geoJSON string
 	var timeEstimated bool
@@ -397,11 +455,12 @@ func (s *Store) FindComparableRoute(ctx context.Context, excludeID, origin, dest
 SELECT route_confidence, route_summary, route_geojson, route_data_version, route_time_estimated
 FROM journeys
 WHERE id <> ? AND lower(origin_name) = lower(?) AND lower(destination_name) = lower(?)
+  AND lower(via) = lower(?)
   AND route_geojson <> '' AND route_status IN ('matched', 'ambiguous', 'estimated')
 ORDER BY CASE route_status WHEN 'matched' THEN 0 WHEN 'ambiguous' THEN 1 ELSE 2 END,
          route_confidence DESC, journey_date DESC
 LIMIT 1
-`, excludeID, strings.TrimSpace(origin), strings.TrimSpace(destination)).Scan(
+`, excludeID, strings.TrimSpace(origin), strings.TrimSpace(destination), encodeList(via)).Scan(
 		&update.Confidence, &update.Summary, &geoJSON, &update.DataVersion, &timeEstimated,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

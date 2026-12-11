@@ -57,7 +57,7 @@ function compareText(left, right) {
 
 function searchText(journey) {
   return [
-    journey.originName, journey.destinationName, journey.journeyDate, J.shortDate(journey.journeyDate, true),
+    journey.originName, journey.destinationName, ...(journey.via || []), journey.journeyDate, J.shortDate(journey.journeyDate, true),
     journey.fareProduct, journey.fareReduction, journey.travelClass, journey.notes, journey.routeFailure,
     J.isObserved(journey) ? "easyride" : "",
   ].filter(Boolean).join(" ").toLocaleLowerCase("de-CH");
@@ -332,7 +332,8 @@ function journeyRow(app, journey, { firstOfDay, withYear, rows }) {
   h("td.date", { class: firstOfDay ? "" : "repeat" },
     h("span.dow", J.weekday(journey.journeyDate)), J.shortDate(journey.journeyDate, withYear)),
   h("td.time", { class: time.tone }, time.text),
-  h("td.route", h("span", J.routeName(journey))),
+  h("td.route", h("span", J.routeName(journey)),
+    J.viaText(journey) ? h("span.via.pencil", { title: J.viaText(journey) }, ` ${J.viaText(journey, true)}`) : null),
   h("td.ticket", ticket.name, ticket.detail ? h("span.red", ` ${ticket.detail}`) : null),
   h("td.dist.num", { class: distance.tone }, distance.text),
   h("td.cost.num", J.formatCHF(journey.priceCents, false)),

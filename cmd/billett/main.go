@@ -321,7 +321,7 @@ func usage() {
   billett import [-db ./data/billett.sqlite] [--raw-archive DIR] receipt.eml [...]
   billett import-mbox [-db ./data/billett.sqlite] [--raw-archive DIR] [--report FILE] mail.mbox
   billett gmail-auth
-  billett fetch-gmail [-db ./data/billett.sqlite] [--raw-archive DIR] [--since 2024-01-01]
+  billett fetch-gmail [-db ./data/billett.sqlite] [--raw-archive DIR] [--since 2024-01-01] [--reparse]
   billett backup [-db ./data/billett.sqlite] --output backup.sqlite
   billett restore [-db ./data/billett.sqlite] --from backup.sqlite [--replace]
   billett requeue-routes [-db ./data/billett.sqlite] [-all]

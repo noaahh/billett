@@ -99,3 +99,10 @@ func TestGmailPollingConfiguration(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchGmailReparseNeedsSince(t *testing.T) {
+	err := fetchGmail([]string{"-db", filepath.Join(t.TempDir(), "billett.sqlite"), "--reparse"})
+	if err == nil || !strings.Contains(err.Error(), "--since") {
+		t.Fatalf("got %v, want --reparse refused without --since", err)
+	}
+}

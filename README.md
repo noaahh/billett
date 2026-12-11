@@ -10,7 +10,7 @@ It reads EasyRide receipts and SBB online purchases from Gmail, a Takeout archiv
 | --- | --- | --- |
 | ![Review: tickets to confirm, timing to check, failed routes](docs/screenshots/review.png) | ![Map: corridors weighted by trips](docs/screenshots/map.png) | ![The journey log at phone width](docs/screenshots/phone.png) |
 
-Distance, time and the map count only trips that happened: EasyRide rides, and tickets once you confirm you travelled. Spend counts every ticket you bought, also those you mark as not travelled.
+Distance, time and the map count only trips that happened: EasyRide rides, and tickets once you confirm you travelled. Spend counts every ticket you bought, also those you mark as not travelled. A day pass such as a Tageskarte counts in spend but has no route, so it is never mapped.
 
 ## Quick start
 
@@ -50,7 +50,7 @@ Old receipts go in with `billett import *.eml` or, from a [Google Takeout](https
 3. Create an OAuth client of type Web application with the redirect URI `https://<your billett address>/api/gmail/callback`.
 4. Give the service `BILLETT_GMAIL_WEB_CLIENT_ID`, `BILLETT_GMAIL_WEB_CLIENT_SECRET` and `BILLETT_PUBLIC_URL` (on NixOS `gmail.webClientIdFile`, `gmail.webClientSecretFile` and `publicUrl`), restart it, and click Connect Gmail in the status bar.
 
-The status bar turns red with Reconnect Gmail when access stops working. `billett fetch-gmail --since 2024-01-01` imports older mail. Without a public address, a Desktop app client and `billett gmail-auth` print a refresh token for `BILLETT_GMAIL_CLIENT_ID`, `BILLETT_GMAIL_CLIENT_SECRET` and `BILLETT_GMAIL_REFRESH_TOKEN` instead.
+The status bar turns red with Reconnect Gmail when access stops working. `billett fetch-gmail --since 2024-01-01` imports older mail. After an upgrade that parses receipts better, `POST /api/gmail/reparse?since=2024-01-01` (or `fetch-gmail` with `--reparse`) parses them again in place and keeps your confirmations and edits. Without a public address, a Desktop app client and `billett gmail-auth` print a refresh token for `BILLETT_GMAIL_CLIENT_ID`, `BILLETT_GMAIL_CLIENT_SECRET` and `BILLETT_GMAIL_REFRESH_TOKEN` instead.
 
 ## Configuration
 

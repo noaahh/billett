@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"billett/internal/ingest"
+	"billett/internal/model"
 	"billett/internal/store"
 )
 
@@ -120,5 +121,53 @@ func TestPollRetriesMessagesItCouldNotFetch(t *testing.T) {
 	}
 	if report.New != 1 || report.Journeys != 1 {
 		t.Fatalf("retry report = %+v", report)
+	}
+}
+
+func TestReparseFetchesHandledMessagesAgainAndKeepsConfirmations(t *testing.T) {
+	ctx := context.Background()
+	mailbox := &fakeMailbox{
+		order: []string{"newsletter", "purchase"},
+		messages: map[string][]byte{
+			"purchase":   testEmail(t, "online_purchase.eml"),
+			"newsletter": []byte("Subject: Neue Angebote\r\n\r\nnot a receipt"),
+		},
+	}
+	poller, database := newPoller(t, mailbox)
+	if _, err := poller.Poll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	journeys, err := database.ListJourneys(ctx)
+	if err != nil || len(journeys) != 1 {
+		t.Fatalf("journeys after import: %d, err %v", len(journeys), err)
+	}
+	confirmed, notes := "confirmed", "Rode it"
+	if _, err := database.PatchJourney(ctx, journeys[0].ID, model.JourneyPatch{OccurrenceStatus: &confirmed, Notes: &notes}); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := poller.ReparseSince(ctx, time.Now().Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Matched != 2 || report.New != 0 || report.Reparsed != 1 || report.Journeys != 0 || report.Rejected != 1 {
+		t.Fatalf("reparse report = %+v", report)
+	}
+	if strings.Join(mailbox.fetched, ",") != "purchase,newsletter,purchase,newsletter" {
+		t.Fatalf("fetched %v, want every message fetched again", mailbox.fetched)
+	}
+	after, err := database.ListJourneys(ctx)
+	if err != nil || len(after) != 1 {
+		t.Fatalf("journeys after reparse: %d, err %v", len(after), err)
+	}
+	if after[0].ID != journeys[0].ID || after[0].OccurrenceStatus != "confirmed" || after[0].Notes != notes {
+		t.Fatalf("journey after reparse: %+v", after[0])
+	}
+	summary, err := database.IngestionSummary(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Total != 2 || summary.Imported != 1 || summary.Journeys != 1 {
+		t.Fatalf("ingestion summary after reparse = %+v", summary)
 	}
 }

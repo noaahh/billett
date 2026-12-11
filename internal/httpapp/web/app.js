@@ -79,7 +79,7 @@ app.upsert = upsert;
 function fingerprint(journeys) {
   return journeys.map((journey) => [
     journey.id, journey.routeStatus, journey.occurrenceStatus, journey.timeSource, journey.journeyDate,
-    journey.validFrom, journey.validTo, journey.originName, journey.destinationName, journey.notes,
+    journey.validFrom, journey.validTo, journey.originName, journey.destinationName, (journey.via || []).join(","), journey.notes,
     journey.routeSummary, journey.routeProvider, journey.routeGeojson ? 1 : 0,
   ].join("|")).join("\n");
 }
@@ -462,7 +462,7 @@ app.save = async (id, changes) => {
 
 app.remove = async (id) => {
   const journey = state.byId.get(id);
-  if (!journey || !window.confirm(`Delete ${journey.originName} to ${journey.destinationName}? This cannot be undone.`)) return;
+  if (!journey || !window.confirm(`Delete ${J.routeName(journey)}? This cannot be undone.`)) return;
   try {
     const response = await fetch(`/api/journeys/${encodeURIComponent(id)}`, {
       method: "DELETE",

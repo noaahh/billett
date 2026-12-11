@@ -28,7 +28,7 @@ var onlineTicketSectionPattern = regexp.MustCompile(`^\+\+ Abschnitt \d+: Billet
 const routeExternalNotice = "Route matching sends origin, destination, journey date, and validity time to transport.opendata.ch. " +
 	"If GEOPS_API_KEY is configured, matched stop coordinates are also sent to api.geops.io."
 
-const ParserVersion = "2"
+const ParserVersion = "3"
 
 func IsSupportedSubject(subject string) bool {
 	key := strings.ToLower(subject)
@@ -104,7 +104,9 @@ func ParseAll(raw []byte, sourceFilename string) ([]model.Journey, error) {
 		journeys[index].SourceFilename = sourceFilename
 		journeys[index].EmailSubject = subject
 		journeys[index].Sender = strings.TrimSpace(header.Get("From"))
-		journeys[index].RouteStatus = "pending"
+		if journeys[index].RouteStatus == "" {
+			journeys[index].RouteStatus = "pending"
+		}
 		journeys[index].Currency = "CHF"
 	}
 	return journeys, nil
@@ -170,12 +172,13 @@ func parseEasyRideText(body string) (model.Journey, error) {
 		}
 	}
 
-	return model.Journey{
+	journey := model.Journey{
 		OrderNumber:         inlineValue(lines, "Bestellnummer"),
 		ReferenceNumber:     reference,
 		JourneyDate:         journeyDate,
 		OriginName:          strings.TrimSpace(strings.TrimPrefix(lines[journeyLine+1], "Reise von ")),
 		DestinationName:     strings.TrimSpace(strings.TrimPrefix(lines[journeyLine+2], "nach ")),
+		Coverage:            model.CoverageRoute,
 		ValidFrom:           validFrom,
 		ValidTo:             validTo,
 		TravelClass:         strings.TrimSpace(strings.TrimPrefix(lines[journeyLine+3], "Klasse ")),
@@ -189,7 +192,11 @@ func parseEasyRideText(body string) (model.Journey, error) {
 		TimeSource:          "recorded",
 		RouteStatus:         "pending",
 		RouteExternalNotice: routeExternalNotice,
-	}, nil
+	}
+	if err := journey.ValidateStations(); err != nil {
+		return model.Journey{}, fmt.Errorf("unexpected EasyRide layout: %w", err)
+	}
+	return journey, nil
 }
 
 func parseOnlinePurchaseText(body string) ([]model.Journey, error) {
@@ -227,7 +234,7 @@ func parseOnlinePurchaseText(body string) ([]model.Journey, error) {
 
 func parseOnlineTicketBlock(lines []string) (model.Journey, error) {
 	priceIndex := findLine(lines, func(line string) bool { return strings.HasPrefix(line, "CHF ") })
-	if priceIndex < 4 {
+	if priceIndex < 2 {
 		return model.Journey{}, fmt.Errorf("ticket product, route, or price not found")
 	}
 	amount, err := parseCHF(lines[priceIndex])
@@ -235,44 +242,32 @@ func parseOnlineTicketBlock(lines []string) (model.Journey, error) {
 		return model.Journey{}, err
 	}
 
-	validityIndex := indexOf(lines, "Gültig:")
-	if validityIndex < 0 || validityIndex+2 >= len(lines) {
-		return model.Journey{}, fmt.Errorf("ticket validity interval not found")
-	}
-	validFromRaw := strings.TrimSpace(strings.TrimRight(lines[validityIndex+1], "-– "))
-	validToRaw := strings.TrimSpace(lines[validityIndex+2])
-	validFrom, err := parseLocalDateTime(validFromRaw)
+	validFrom, validTo, err := onlineTicketValidity(lines)
 	if err != nil {
-		return model.Journey{}, fmt.Errorf("parse validity start: %w", err)
-	}
-	validTo, err := parseLocalDateTime(validToRaw)
-	if err != nil {
-		return model.Journey{}, fmt.Errorf("parse validity end: %w", err)
+		return model.Journey{}, err
 	}
 
-	fareParts := strings.Split(lines[priceIndex-1], ",")
-	for index := range fareParts {
-		fareParts[index] = strings.TrimSpace(fareParts[index])
+	layout, err := onlineTicketLayout(lines[:priceIndex-1])
+	if err != nil {
+		return model.Journey{}, err
 	}
-	travelClass := fareParts[0]
-	fareDetail, fareReduction := "", ""
-	if len(fareParts) > 1 {
-		fareDetail = fareParts[1]
-	}
-	if len(fareParts) > 2 {
-		fareReduction = strings.Join(fareParts[2:], ", ")
+	travelClass, fareDetail, fareReduction := splitFareLine(lines[priceIndex-1])
+	if len(layout.seats) > 0 {
+		fareDetail = strings.Join(append(nonEmpty(fareDetail), layout.seats...), ", ")
 	}
 
-	return model.Journey{
+	journey := model.Journey{
 		OrderNumber:         valueForLabel(lines, "Bestell-Nr.:"),
 		ReferenceNumber:     valueForLabel(lines, "Referenz-Nr.:"),
 		JourneyDate:         validFrom[:10],
-		OriginName:          lines[priceIndex-3],
-		DestinationName:     lines[priceIndex-2],
+		OriginName:          layout.origin,
+		DestinationName:     layout.destination,
+		Via:                 layout.via,
+		Coverage:            model.CoverageRoute,
 		ValidFrom:           validFrom,
 		ValidTo:             validTo,
 		TravelClass:         travelClass,
-		FareProduct:         lines[priceIndex-4],
+		FareProduct:         layout.product,
 		FareDetail:          fareDetail,
 		FareReduction:       fareReduction,
 		PriceCents:          amount,
@@ -282,7 +277,209 @@ func parseOnlineTicketBlock(lines []string) (model.Journey, error) {
 		RouteStatus:         "pending",
 		RouteTimeEstimated:  true,
 		RouteExternalNotice: routeExternalNotice,
-	}, nil
+	}
+	if layout.network {
+		journey.Coverage = model.CoverageNetwork
+		journey.RouteStatus = model.RouteNotApplicable
+		journey.RouteTimeEstimated = false
+		journey.RouteExternalNotice = ""
+	}
+	if err := journey.ValidateStations(); err != nil {
+		return model.Journey{}, fmt.Errorf("unexpected ticket layout: %w", err)
+	}
+	return journey, nil
+}
+
+// ticketLayout is what the lines above a ticket's fare line mean.
+type ticketLayout struct {
+	product     string
+	origin      string
+	destination string
+	via         []string
+	seats       []string
+	network     bool
+}
+
+var birthDatePattern = regexp.MustCompile(`^\d{1,2}\.\d{1,2}\.\d{4}$`)
+
+// onlineTicketLayout reads the lines between a ticket's section heading and
+// its fare line. A personal ticket starts with the traveller's name and birth
+// date, then the product, then the route if it has one:
+//
+//	Traveller Name
+//	01.01.1990
+//	Streckenbillett
+//	Origin
+//	via Station A - Station B   (only when the ticket names a route)
+//	Destination
+//
+// A day pass stops after the product. The name and birth date are personal
+// data and never leave this function. Lines are taken by what they are, not
+// by their distance from the price: counting back from the price put the via
+// line in the origin and, for a day pass, the birth date in the origin.
+func onlineTicketLayout(head []string) (ticketLayout, error) {
+	var layout ticketLayout
+	rest := head
+	header := findLine(head, birthDatePattern.MatchString)
+	if header >= 0 {
+		rest = head[header+1:]
+	}
+	kept := make([]string, 0, len(rest))
+	for _, line := range rest {
+		if seatPattern.MatchString(line) {
+			layout.seats = append(layout.seats, line)
+			continue
+		}
+		kept = append(kept, line)
+	}
+	rest = kept
+
+	viaIndex := findLine(rest, isViaLine)
+	switch {
+	case viaIndex >= 0:
+		if viaIndex == 0 || viaIndex+1 >= len(rest) {
+			return layout, fmt.Errorf("via line without origin or destination")
+		}
+		layout.origin = rest[viaIndex-1]
+		layout.via = SplitVia(rest[viaIndex])
+		layout.destination = rest[viaIndex+1]
+		if viaIndex >= 2 {
+			layout.product = rest[viaIndex-2]
+		}
+	case header >= 0:
+		if len(rest) == 0 {
+			return layout, fmt.Errorf("ticket product not found")
+		}
+		layout.product = rest[0]
+		switch route := rest[1:]; len(route) {
+		case 0:
+			layout.network = true
+		case 2:
+			layout.origin, layout.destination = route[0], route[1]
+		default:
+			if !IsNetworkProduct(layout.product) {
+				return layout, fmt.Errorf("expected an origin and a destination after %q, found %d line(s)", layout.product, len(route))
+			}
+		}
+	case len(rest) >= 1 && IsNetworkProduct(rest[len(rest)-1]):
+		layout.product = rest[len(rest)-1]
+		layout.network = true
+	case len(rest) >= 2:
+		layout.origin, layout.destination = rest[len(rest)-2], rest[len(rest)-1]
+		if len(rest) >= 3 {
+			layout.product = rest[len(rest)-3]
+		}
+	default:
+		return layout, fmt.Errorf("ticket product or route not found")
+	}
+	if IsNetworkProduct(layout.product) {
+		layout.network = true
+	}
+	if layout.network {
+		layout.origin, layout.destination, layout.via = "", "", nil
+	}
+	return layout, nil
+}
+
+func isViaLine(line string) bool {
+	return strings.HasPrefix(strings.ToLower(line), "via ")
+}
+
+// seatPattern matches the carriage and place lines of a seat or bicycle
+// reservation, such as "Wagen 3" and "Platz 88 Velohaken oben".
+var seatPattern = regexp.MustCompile(`(?i)^(wagen|platz)\s+\d`)
+
+// modeMarkerPattern matches the words a via line puts between stations to
+// say a section is not by train, as in "via Spiez - BUS - Aeschi - BUS".
+var modeMarkerPattern = regexp.MustCompile(`^[A-ZÄÖÜ]+$`)
+
+// SplitVia turns a ticket's via line into its stations, in travel order.
+func SplitVia(line string) []string {
+	line = strings.TrimSpace(line)
+	if isViaLine(line) {
+		line = line[len("via "):]
+	}
+	stations := make([]string, 0)
+	for _, part := range strings.Split(line, " - ") {
+		part = strings.TrimSpace(part)
+		if part == "" || modeMarkerPattern.MatchString(part) {
+			continue
+		}
+		stations = append(stations, part)
+	}
+	return stations
+}
+
+var networkProductPattern = regexp.MustCompile(`(?i)(tageskarte|tagespass|tages-pass|uhr-pass|generalabonnement|^ga(\s|$)|^halbtax(-abo)?$|^halbtax-abonnement$)`)
+
+// IsNetworkProduct tells whether a fare product is valid across a network
+// or area for a period, without a route: Tageskarte zum Halbtax,
+// Spartageskarte, Gemeinde-Tageskarte, a GA, and the like.
+func IsNetworkProduct(product string) bool {
+	return networkProductPattern.MatchString(strings.TrimSpace(product))
+}
+
+var dateTimePattern = regexp.MustCompile(`\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}`)
+
+// onlineTicketValidity reads the first two timestamps after "Gültig:". A
+// ticket bound to a train prints "Nur gültig für: IR 1234" in between.
+func onlineTicketValidity(lines []string) (string, string, error) {
+	validityIndex := findLine(lines, func(line string) bool {
+		return strings.HasPrefix(strings.ToLower(line), "gültig:")
+	})
+	if validityIndex < 0 {
+		return "", "", fmt.Errorf("ticket validity interval not found")
+	}
+	var stamps []string
+	for index := validityIndex; index < len(lines) && index <= validityIndex+4 && len(stamps) < 2; index++ {
+		stamps = append(stamps, dateTimePattern.FindAllString(lines[index], 2-len(stamps))...)
+	}
+	if len(stamps) < 2 {
+		return "", "", fmt.Errorf("ticket validity interval not found")
+	}
+	validFrom, err := parseLocalDateTime(stamps[0])
+	if err != nil {
+		return "", "", fmt.Errorf("parse validity start: %w", err)
+	}
+	validTo, err := parseLocalDateTime(stamps[1])
+	if err != nil {
+		return "", "", fmt.Errorf("parse validity end: %w", err)
+	}
+	return validFrom, validTo, nil
+}
+
+var (
+	travelClassPattern = regexp.MustCompile(`^\d\. Klasse$`)
+	journeyTypePattern = regexp.MustCompile(`(?i)^(einfache fahrt|hin- und rückfahrt|retour)$`)
+)
+
+// splitFareLine reads "2. Klasse, einfache Fahrt, Halbtax-Abo". Any part may
+// be missing: a bicycle ticket has no class, a supersaver no journey type.
+func splitFareLine(line string) (travelClass, detail, reduction string) {
+	var reductions []string
+	for _, part := range strings.Split(line, ",") {
+		part = strings.TrimSpace(part)
+		switch {
+		case part == "":
+		case travelClass == "" && travelClassPattern.MatchString(part):
+			travelClass = part
+		case detail == "" && journeyTypePattern.MatchString(part):
+			detail = part
+		default:
+			reductions = append(reductions, part)
+		}
+	}
+	return travelClass, detail, strings.Join(reductions, ", ")
+}
+
+func nonEmpty(values ...string) []string {
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != "" {
+			result = append(result, value)
+		}
+	}
+	return result
 }
 
 func extractBodies(header textproto.MIMEHeader, body io.Reader) ([]string, []string, error) {

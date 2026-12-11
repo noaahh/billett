@@ -113,11 +113,15 @@ func TestFindComparableRouteSkipsTheJourneyItself(t *testing.T) {
 	defer database.Close()
 	geometry := json.RawMessage(`{"type":"FeatureCollection","features":[]}`)
 	own := insertRouteFixture(t, database, "own", &model.RouteUpdate{Status: "ambiguous", GeoJSON: geometry, Summary: "walk · S 23 · 04:59–05:40"})
-	if _, found, err := database.FindComparableRoute(ctx, own.ID, "Sierre, Bahnhof", "Leuk"); err != nil || found {
+	if _, found, err := database.FindComparableRoute(ctx, own.ID, "Sierre, Bahnhof", "Leuk", nil); err != nil || found {
 		t.Fatalf("found %v, err %v: the journey's own route was reused", found, err)
 	}
 	other := insertRouteFixture(t, database, "other", &model.RouteUpdate{Status: "matched", Confidence: 0.9, GeoJSON: geometry, Summary: "S 23"})
-	if _, found, err := database.FindComparableRoute(ctx, own.ID, "Sierre, Bahnhof", "Leuk"); err != nil || !found {
+	if _, found, err := database.FindComparableRoute(ctx, own.ID, "Sierre, Bahnhof", "Leuk", nil); err != nil || !found {
 		t.Fatalf("found %v, err %v: the other journey %s on the corridor was not reused", found, err, other.ID)
+	}
+	// A ticket via another station takes another line.
+	if _, found, err := database.FindComparableRoute(ctx, own.ID, "Sierre, Bahnhof", "Leuk", []string{"Gampel AG"}); err != nil || found {
+		t.Fatalf("found %v, err %v: a route without the via station was reused", found, err)
 	}
 }

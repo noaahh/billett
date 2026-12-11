@@ -13,6 +13,9 @@ export const isExcluded = (journey) => journey.occurrenceStatus === "excluded";
 export const isObserved = (journey) => journey.evidenceType === "observed";
 export const isRouteActive = (journey) => journey.routeStatus === "queued" || journey.routeStatus === "matching";
 export const hasRoute = (journey) => Boolean(journey.routeGeojson);
+// A day pass or travelcard: valid across an area, with no stations and no
+// route to find. It counts in spend like any ticket.
+export const isNetwork = (journey) => journey.coverage === "network";
 // Recorded by EasyRide or typed in by the owner: the only times that count as
 // time on the move.
 export const reliableTime = (journey) => journey.timeSource === "recorded" || journey.timeSource === "user_supplied";
@@ -35,7 +38,7 @@ export function isFuture(journey) {
 export function reviewKind(journey) {
   if (isExcluded(journey)) return null;
   if (isUnconfirmed(journey)) return isFuture(journey) ? "waiting" : "confirm";
-  if (isRouteActive(journey)) return null;
+  if (isNetwork(journey) || isRouteActive(journey)) return null;
   if (journey.routeStatus === "error" || !hasRoute(journey)) return "failed";
   if (journey.routeStatus === "ambiguous" && !reliableTime(journey)) return "timing";
   return null;
@@ -44,8 +47,9 @@ export function reviewKind(journey) {
 export const needsReview = (journey) => ["confirm", "timing", "failed"].includes(reviewKind(journey));
 
 // A route that failed or was never built, as the server's "failed" requeue
-// scope sees it.
-export const routeNeedsRebuild = (journey) => !isRouteActive(journey) && (journey.routeStatus === "error" || !hasRoute(journey));
+// scope sees it. A ticket without a fixed route has none to build.
+export const routeNeedsRebuild = (journey) => !isNetwork(journey) && journey.routeStatus !== "not_applicable"
+  && !isRouteActive(journey) && (journey.routeStatus === "error" || !hasRoute(journey));
 
 export function failureReason(journey) {
   return journey.routeFailure || (journey.routeStatus === "error" ? "Route could not be reconstructed" : "Route not built yet");
@@ -154,6 +158,7 @@ export function validityText(journey) {
 
 export function distanceCell(journey) {
   if (isExcluded(journey)) return { text: "", tone: "" };
+  if (isNetwork(journey)) return { text: "no fixed route", tone: "pencil" };
   if (isRouteActive(journey)) return { text: "finding route", tone: "pencil" };
   if (!hasRoute(journey)) return { text: "no route", tone: "pencil" };
   const km = formatDistance(distanceKm(journey));
@@ -189,7 +194,17 @@ export function fareText(journey) {
 }
 
 export function routeName(journey) {
+  if (isNetwork(journey)) return journey.fareProduct || "Day pass";
   return `${journey.originName} → ${journey.destinationName}`;
+}
+
+// The stations a ticket names between origin and destination: "via A, B"
+// in full, or "via A +2" for the table.
+export function viaText(journey, compact = false) {
+  const via = journey.via || [];
+  if (via.length === 0) return "";
+  if (compact && via.length > 1) return `via ${via[0]} +${via.length - 1}`;
+  return `via ${via.join(", ")}`;
 }
 
 // Formatting.

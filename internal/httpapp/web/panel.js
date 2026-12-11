@@ -19,6 +19,11 @@ export function renderPanel(app) {
 
 function lead(journey) {
   const kind = J.reviewKind(journey);
+  if (J.isNetwork(journey)) {
+    return kind === "confirm" || kind === "waiting"
+      ? "A pass you bought, valid without a fixed route. It counts in spend; confirm whether you used it."
+      : "A pass valid without a fixed route. It counts in spend, but has no route, so it adds no distance and stays off the map.";
+  }
   if (kind === "confirm") return "A ticket you bought. It counts in spend, but not in distance or time until you confirm you travelled.";
   if (kind === "waiting") return "A ticket for a later date. It counts in spend already; billett asks whether you travelled once the date has passed.";
   if (J.isExcluded(journey)) return "A ticket you did not use. It stays in spend, and is left out of travel totals and the map.";
@@ -118,6 +123,7 @@ export function timeInputs(app, journey, place) {
 
 function ticketSection(journey) {
   const rows = [h("dt", "Fare"), h("dd", J.fareText(journey))];
+  if (J.viaText(journey)) rows.push(h("dt", "Route"), h("dd", `${journey.originName} → ${journey.destinationName}, ${J.viaText(journey)}`));
   rows.push(h("dt", "Price"), h("dd", [J.formatCHF(journey.priceCents), journey.paymentMethod].filter(Boolean).join(", ")));
   if (journey.timeSource === "validity_window") {
     rows.push(h("dt", "Valid"), h("dd", `${J.dateTime(journey.validFrom)} to ${J.dateTime(journey.validTo)}`));
@@ -153,6 +159,10 @@ function failureAdvice(reason) {
 }
 
 function routeSection(app, journey) {
+  if (J.isNetwork(journey)) {
+    return h("section", h("h3", "Route"),
+      h("p.route-state", "None: the pass is valid across its area, so billett looks no route up for it."));
+  }
   const rebuild = h("button.btn", {
     type: "button", disabled: J.isRouteActive(journey), onclick: () => app.rebuild([journey.id]),
   }, "Rebuild route", kbd("R"));
@@ -258,14 +268,17 @@ function editForm(app, journey) {
         const data = new FormData(event.currentTarget);
         const changes = {
           journeyDate: data.get("journeyDate"),
-          originName: data.get("originName"),
-          destinationName: data.get("destinationName"),
           validFrom: J.zurichRFC3339(data.get("validFrom")),
           validTo: J.zurichRFC3339(data.get("validTo")),
           occurrenceStatus: data.get("occurrenceStatus"),
           timeSource: data.get("timeSource"),
           notes: data.get("notes"),
         };
+        if (!J.isNetwork(journey)) {
+          changes.originName = data.get("originName");
+          changes.destinationName = data.get("destinationName");
+          changes.via = String(data.get("via") || "").split(",").map((station) => station.trim()).filter(Boolean);
+        }
         await app.save(journey.id, changes);
       },
     },
@@ -274,8 +287,12 @@ function editForm(app, journey) {
       field("Did you travel?", h("select", { name: "occurrenceStatus" },
         [["confirmed", "Yes, confirmed"], ["unconfirmed", "Not confirmed yet"], ["excluded", "Did not travel"]].map(([option, label]) =>
           h("option", { value: option, selected: value("occurrenceStatus", journey.occurrenceStatus) === option }, label)))),
-      field("From", h("input", { name: "originName", required: true, value: value("originName", journey.originName), dataset: { focusKey: "edit-origin" } })),
-      field("To", h("input", { name: "destinationName", required: true, value: value("destinationName", journey.destinationName), dataset: { focusKey: "edit-destination" } })),
+      J.isNetwork(journey) ? null : [
+        field("From", h("input", { name: "originName", required: true, value: value("originName", journey.originName), dataset: { focusKey: "edit-origin" } })),
+        field("To", h("input", { name: "destinationName", required: true, value: value("destinationName", journey.destinationName), dataset: { focusKey: "edit-destination" } })),
+        h("label.form-field.wide", h("span", "Via, separated by commas"),
+          h("input", { name: "via", value: value("via", (journey.via || []).join(", ")), dataset: { focusKey: "edit-via" } })),
+      ],
       field("Start", h("input", { name: "validFrom", type: "datetime-local", required: true, value: value("validFrom", J.localDateTimeValue(journey.validFrom)), dataset: { focusKey: "edit-from" } })),
       field("End", h("input", { name: "validTo", type: "datetime-local", required: true, value: value("validTo", J.localDateTimeValue(journey.validTo)), dataset: { focusKey: "edit-to" } })),
       field("The times are", h("select", { name: "timeSource" },

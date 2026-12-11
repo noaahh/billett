@@ -49,7 +49,7 @@ func Write(writer io.Writer, format string, journeys []model.Journey) error {
 
 func CSV(writer io.Writer, journeys []model.Journey) error {
 	csvWriter := csv.NewWriter(writer)
-	if err := csvWriter.Write([]string{"id", "date", "origin", "destination", "valid_from", "valid_to", "evidence_type", "occurrence_status", "time_source", "fare_product", "price_cents", "currency", "route_status", "route_provider", "route_confidence", "notes"}); err != nil {
+	if err := csvWriter.Write([]string{"id", "date", "origin", "destination", "valid_from", "valid_to", "evidence_type", "occurrence_status", "time_source", "fare_product", "price_cents", "currency", "route_status", "route_provider", "route_confidence", "notes", "via", "coverage"}); err != nil {
 		return err
 	}
 	for _, journey := range journeys {
@@ -57,7 +57,8 @@ func CSV(writer io.Writer, journeys []model.Journey) error {
 			spreadsheetSafe(journey.DestinationName), spreadsheetSafe(journey.ValidFrom), spreadsheetSafe(journey.ValidTo), spreadsheetSafe(journey.EvidenceType),
 			spreadsheetSafe(journey.OccurrenceStatus), spreadsheetSafe(journey.TimeSource), spreadsheetSafe(journey.FareProduct),
 			strconv.FormatInt(journey.PriceCents, 10), journey.Currency, journey.RouteStatus,
-			spreadsheetSafe(journey.RouteProvider), strconv.FormatFloat(journey.RouteConfidence, 'f', -1, 64), spreadsheetSafe(journey.Notes)}); err != nil {
+			spreadsheetSafe(journey.RouteProvider), strconv.FormatFloat(journey.RouteConfidence, 'f', -1, 64), spreadsheetSafe(journey.Notes),
+			spreadsheetSafe(strings.Join(journey.Via, " - ")), journey.Coverage}); err != nil {
 			return err
 		}
 	}
