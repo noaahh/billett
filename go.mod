@@ -1,6 +1,6 @@
 module billett
 
-go 1.26
+go 1.26.12
 
 require (
 	github.com/emersion/go-mbox v1.0.4
