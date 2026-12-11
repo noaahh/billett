@@ -97,7 +97,7 @@ func serve(arguments []string, logger *log.Logger) error {
 		return err
 	}
 	rawArchiveDir := os.Getenv("BILLETT_RAW_ARCHIVE_DIR")
-	poller, pollInterval, err := newGmailPoller(database, &ingest.Service{Store: database, RawArchiveDir: rawArchiveDir})
+	polling, err := newGmailPolling(database, &ingest.Service{Store: database, RawArchiveDir: rawArchiveDir})
 	if err != nil {
 		return err
 	}
@@ -108,9 +108,11 @@ func serve(arguments []string, logger *log.Logger) error {
 		Version:       version,
 	}
 	// A nil *mailpoll.Poller in the interface field would read as configured.
-	if poller != nil {
-		config.MailPoller = poller
-		config.MailPollInterval = pollInterval
+	if polling != nil {
+		config.MailPoller = polling.poller
+		config.MailPollInterval = polling.interval
+		config.GmailGrants = polling.grants
+		config.GmailConsent = polling.consent
 	}
 	app, err := httpapp.NewWithConfig(database, matcher, config, logger)
 	if err != nil {
@@ -136,8 +138,11 @@ func serve(arguments []string, logger *log.Logger) error {
 	}()
 	logger.Printf("listening on http://%s", *address)
 	logger.Printf("database %s", *databasePath)
-	if poller != nil {
-		logger.Printf("polling Gmail every %s", pollInterval)
+	if polling != nil {
+		logger.Printf("polling Gmail every %s", polling.interval)
+		if polling.consent != nil {
+			logger.Printf("Gmail reconnect redirect URI %s", polling.consent.RedirectURI)
+		}
 	}
 	select {
 	case err := <-serverErrors:

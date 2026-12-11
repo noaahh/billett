@@ -1173,9 +1173,24 @@ footer {
   font-size: 0.62rem;
 }
 
-.ingest-line a {
+.ingest-line a,
+.link-button {
   color: var(--ink);
   text-underline-offset: 3px;
+}
+
+.link-button {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.link-button:disabled {
+  cursor: wait;
+  opacity: 0.6;
 }
 
 #mail-poll-status[data-state="ready"],

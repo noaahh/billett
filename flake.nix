@@ -60,6 +60,7 @@
                       enable = true;
                       address = "::";
                       installCli = true;
+                      publicUrl = "https://billett.example.com";
                       environment.BILLETT_AUTH_USERNAME = "billett";
                       environmentFile = "/run/secrets/billett.env";
                       authPasswordFile = "/run/secrets/billett-auth-password";
@@ -67,6 +68,8 @@
                         clientIdFile = "/run/secrets/gmail-client-id";
                         clientSecretFile = "/run/secrets/gmail-client-secret";
                         refreshTokenFile = "/run/secrets/gmail-refresh-token";
+                        webClientIdFile = "/run/secrets/gmail-web-client-id";
+                        webClientSecretFile = "/run/secrets/gmail-web-client-secret";
                       };
                     };
                   }
@@ -81,6 +84,9 @@
               grep -F 'Environment="BILLETT_AUTH_PASSWORD_FILE=%d/auth-password"' "$file"
               grep -F 'Environment="BILLETT_GMAIL_REFRESH_TOKEN_FILE=%d/gmail-refresh-token"' "$file"
               grep -F 'LoadCredential=gmail-client-secret:/run/secrets/gmail-client-secret' "$file"
+              grep -F 'Environment="BILLETT_GMAIL_WEB_CLIENT_SECRET_FILE=%d/gmail-web-client-secret"' "$file"
+              grep -F 'LoadCredential=gmail-web-client-id:/run/secrets/gmail-web-client-id' "$file"
+              grep -F 'Environment="BILLETT_PUBLIC_URL=https://billett.example.com"' "$file"
               grep -F 'EnvironmentFile=/run/secrets/billett.env' "$file"
               grep -F 'DynamicUser=true' "$file"
               touch $out

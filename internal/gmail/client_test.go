@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -22,13 +24,15 @@ func fakeGoogle(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		}
 		switch request.Form.Get("grant_type") {
 		case "refresh_token":
-			if request.Form.Get("refresh_token") != "refresh-1" {
+			// refresh-2 stands for a grant obtained by a later reconnect.
+			access := map[string]string{"refresh-1": "access-1", "refresh-2": "access-2"}[request.Form.Get("refresh_token")]
+			if access == "" {
 				writer.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(writer).Encode(map[string]string{"error": "invalid_grant", "error_description": "Token has been expired or revoked."})
 				return
 			}
 			refreshes.Add(1)
-			json.NewEncoder(writer).Encode(map[string]any{"access_token": "access-1", "expires_in": 3599})
+			json.NewEncoder(writer).Encode(map[string]any{"access_token": access, "expires_in": 3599})
 		case "authorization_code":
 			if request.Form.Get("code") != "code-1" || request.Form.Get("code_verifier") == "" {
 				writer.WriteHeader(http.StatusBadRequest)
@@ -39,7 +43,7 @@ func fakeGoogle(t *testing.T) (*httptest.Server, *atomic.Int32) {
 		}
 	})
 	mux.HandleFunc("GET /api/messages", func(writer http.ResponseWriter, request *http.Request) {
-		if request.Header.Get("Authorization") != "Bearer access-1" {
+		if authorization := request.Header.Get("Authorization"); authorization != "Bearer access-1" && authorization != "Bearer access-2" {
 			writer.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -137,5 +141,58 @@ func TestAuthorizationReturnsRefreshToken(t *testing.T) {
 	}
 	if token != "refresh-1" {
 		t.Fatalf("token = %q", token)
+	}
+}
+
+// swappableSource stands in for the grant resolver while the dashboard
+// stores a new grant.
+type swappableSource struct {
+	mu          sync.Mutex
+	credentials Credentials
+}
+
+func (s *swappableSource) Credentials(context.Context) (Credentials, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.credentials, nil
+}
+
+func (s *swappableSource) set(refreshToken string) {
+	s.mu.Lock()
+	s.credentials.RefreshToken = refreshToken
+	s.mu.Unlock()
+}
+
+func TestClientPicksUpReplacedGrantWithoutRestart(t *testing.T) {
+	server, refreshes := fakeGoogle(t)
+	source := &swappableSource{credentials: Credentials{ClientID: "web-id", ClientSecret: "web-secret", RefreshToken: "revoked"}}
+	client := NewClientFrom(source)
+	client.TokenURL = server.URL + "/token"
+	client.APIURL = server.URL + "/api"
+
+	if _, err := client.List(context.Background(), "from:sbb.ch"); err == nil || !strings.Contains(err.Error(), "invalid_grant") {
+		t.Fatalf("revoked grant: err = %v, want invalid_grant", err)
+	}
+	source.set("refresh-1")
+	if _, err := client.List(context.Background(), "from:sbb.ch"); err != nil {
+		t.Fatalf("after reconnect: %v", err)
+	}
+	if refreshes.Load() != 1 {
+		t.Fatalf("refreshed %d times, want 1", refreshes.Load())
+	}
+	// A second reconnect must not keep using the access token of the first.
+	source.set("refresh-2")
+	if _, err := client.List(context.Background(), "from:sbb.ch"); err != nil {
+		t.Fatalf("after second reconnect: %v", err)
+	}
+	if refreshes.Load() != 2 {
+		t.Fatalf("refreshed %d times, want 2: the cached token outlived its grant", refreshes.Load())
+	}
+}
+
+func TestClientReportsNotConnected(t *testing.T) {
+	client := NewClientFrom(Grants{})
+	if _, err := client.List(context.Background(), "from:sbb.ch"); !errors.Is(err, ErrNotConnected) {
+		t.Fatalf("err = %v, want ErrNotConnected", err)
 	}
 }

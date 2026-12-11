@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"billett/internal/gmail"
 	"billett/internal/ingest"
 	"billett/internal/mailpoll"
 	"billett/internal/model"
@@ -38,8 +40,11 @@ type Server struct {
 	routeWake    chan struct{}
 	mailPoller   mailPoller
 	pollInterval time.Duration
+	pollWake     chan struct{}
 	pollMu       sync.Mutex
 	poll         pollStatus
+	gmailGrants  gmailGrants
+	gmailConsent *gmail.WebConsent
 }
 
 type Config struct {
@@ -51,10 +56,20 @@ type Config struct {
 	// does, so new journeys reach the route worker right away.
 	MailPoller       mailPoller
 	MailPollInterval time.Duration
+	// GmailGrants tells which refresh token the poller uses, for the
+	// connection state. Without it a configured poller counts as connected.
+	GmailGrants gmailGrants
+	// GmailConsent, when set, lets the dashboard reconnect Gmail through
+	// Google's consent screen. It needs MailPoller.
+	GmailConsent *gmail.WebConsent
 }
 
 type mailPoller interface {
 	Poll(context.Context) (mailpoll.Report, error)
+}
+
+type gmailGrants interface {
+	Current(context.Context) (gmail.Grant, error)
 }
 
 type pollStatus struct {
@@ -83,6 +98,9 @@ func NewWithConfig(database *store.Store, matcher routeMatcher, config Config, l
 	if config.MailPoller != nil && config.MailPollInterval <= 0 {
 		return nil, fmt.Errorf("mail polling needs a positive interval")
 	}
+	if config.GmailConsent != nil && config.MailPoller == nil {
+		return nil, fmt.Errorf("the Gmail consent flow needs mail polling")
+	}
 	staticFiles, err := fs.Sub(webFiles, "web")
 	if err != nil {
 		return nil, fmt.Errorf("open embedded web files: %w", err)
@@ -99,6 +117,9 @@ func NewWithConfig(database *store.Store, matcher routeMatcher, config Config, l
 		routeWake:    make(chan struct{}, 1),
 		mailPoller:   config.MailPoller,
 		pollInterval: config.MailPollInterval,
+		pollWake:     make(chan struct{}, 1),
+		gmailGrants:  config.GmailGrants,
+		gmailConsent: config.GmailConsent,
 	}, nil
 }
 
@@ -126,13 +147,27 @@ func (s *Server) runMailPoller(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-s.pollWake:
 		}
+	}
+}
+
+func (s *Server) wakeMailPoller() {
+	select {
+	case s.pollWake <- struct{}{}:
+	default:
 	}
 }
 
 func (s *Server) pollMail(ctx context.Context) {
 	report, err := s.mailPoller.Poll(ctx)
 	if ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, gmail.ErrNotConnected) {
+		// Nothing to poll until the owner connects Gmail; the connection
+		// state says so, and a log line every pass would not.
+		s.queuePendingRoutes(ctx)
 		return
 	}
 	now := time.Now()
@@ -153,7 +188,12 @@ func (s *Server) pollMail(ctx context.Context) {
 		s.logger.Printf("mail poll: %d new message(s), %d journey(s) created, %d need review",
 			report.New, report.Journeys, report.Rejected)
 	}
-	// Also picks up journeys a command-line import stored meanwhile.
+	s.queuePendingRoutes(ctx)
+}
+
+// queuePendingRoutes also picks up journeys a command-line import stored
+// meanwhile.
+func (s *Server) queuePendingRoutes(ctx context.Context) {
 	queued, queueErr := s.store.QueuePendingRoutes(ctx)
 	if queueErr != nil {
 		s.logger.Printf("queue pending routes: %v", queueErr)
@@ -163,27 +203,66 @@ func (s *Server) pollMail(ctx context.Context) {
 	}
 }
 
+// Gmail connection states the dashboard shows.
+const (
+	gmailOff            = "off"
+	gmailNeverConnected = "never_connected"
+	gmailConnected      = "connected"
+	gmailFailing        = "failing"
+)
+
 // mailPollHealth reports the poller's state. Polling counts as stale when no
-// pass succeeded for four intervals (at least an hour): typically a revoked
-// Gmail grant, which needs `billett gmail-auth` again.
-func (s *Server) mailPollHealth() (map[string]any, bool) {
+// pass succeeded for four intervals (at least an hour) since the server
+// started or Gmail was last reconnected: typically a revoked Gmail grant,
+// which needs a reconnect. Never having connected is not stale: there is
+// nothing to poll yet.
+func (s *Server) mailPollHealth(ctx context.Context) (map[string]any, bool) {
+	reconnect := s.gmailConsent != nil
 	if s.mailPoller == nil {
-		return map[string]any{"configured": false}, true
+		return map[string]any{"configured": false, "state": gmailOff, "reconnectAvailable": false}, true
+	}
+	var grant gmail.Grant
+	var grantErr error
+	if s.gmailGrants != nil {
+		grant, grantErr = s.gmailGrants.Current(ctx)
 	}
 	s.pollMu.Lock()
 	status := s.poll
 	s.pollMu.Unlock()
-	staleAfter := max(4*s.pollInterval, time.Hour)
-	reference := status.lastSuccessAt
-	if reference.IsZero() {
-		reference = status.startedAt
+
+	state := gmailConnected
+	lastError := status.lastError
+	switch {
+	case errors.Is(grantErr, gmail.ErrNotConnected):
+		state = gmailNeverConnected
+	case grantErr != nil:
+		state = gmailFailing
+		if lastError == "" {
+			lastError = grantErr.Error()
+		}
+	case lastError != "":
+		state = gmailFailing
 	}
-	healthy := reference.IsZero() || time.Since(reference) <= staleAfter
+
+	staleAfter := max(4*s.pollInterval, time.Hour)
+	reference := status.startedAt
+	if status.lastSuccessAt.After(reference) {
+		reference = status.lastSuccessAt
+	}
+	healthy := state == gmailNeverConnected || reference.IsZero() || time.Since(reference) <= staleAfter
 	result := map[string]any{
-		"configured": true,
-		"interval":   s.pollInterval.String(),
-		"healthy":    healthy,
-		"lastReport": status.lastReport,
+		"configured":         true,
+		"state":              state,
+		"reconnectAvailable": reconnect,
+		"interval":           s.pollInterval.String(),
+		"healthy":            healthy,
+		"lastReport":         status.lastReport,
+	}
+	if grant.Source != "" {
+		result["grantSource"] = grant.Source
+	}
+	if !grant.ConnectedAt.IsZero() {
+		result["connectedAt"] = grant.ConnectedAt.UTC().Format(time.RFC3339)
 	}
 	if !status.lastAttemptAt.IsZero() {
 		result["lastAttemptAt"] = status.lastAttemptAt.UTC().Format(time.RFC3339)
@@ -191,8 +270,8 @@ func (s *Server) mailPollHealth() (map[string]any, bool) {
 	if !status.lastSuccessAt.IsZero() {
 		result["lastSuccessAt"] = status.lastSuccessAt.UTC().Format(time.RFC3339)
 	}
-	if status.lastError != "" {
-		result["lastError"] = status.lastError
+	if lastError != "" {
+		result["lastError"] = lastError
 	}
 	return result, healthy
 }
@@ -207,6 +286,8 @@ func (s *Server) Handler() http.Handler {
 	protected.HandleFunc("POST /api/import", s.importUpload)
 	protected.HandleFunc("GET /api/ingestions", s.listIngestions)
 	protected.HandleFunc("POST /api/journeys/{id}/match-route", s.matchRoute)
+	protected.HandleFunc("POST /api/gmail/connect", s.beginGmailConsent)
+	protected.HandleFunc("GET "+gmail.CallbackPath, s.finishGmailConsent)
 	protected.HandleFunc("/", s.serveWeb)
 	public.Handle("/", s.requireAuthentication(s.requireSameOrigin(protected)))
 	return s.securityHeaders(s.logging(public))
@@ -222,7 +303,7 @@ func (s *Server) health(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusServiceUnavailable, err)
 		return
 	}
-	mailPolling, pollingHealthy := s.mailPollHealth()
+	mailPolling, pollingHealthy := s.mailPollHealth(request.Context())
 	status := http.StatusOK
 	if !pollingHealthy {
 		status = http.StatusServiceUnavailable

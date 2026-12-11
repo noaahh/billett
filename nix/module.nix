@@ -37,12 +37,25 @@ let
       variable = "BILLETT_GMAIL_REFRESH_TOKEN";
       file = cfg.gmail.refreshTokenFile;
     };
+    gmail-web-client-id = {
+      variable = "BILLETT_GMAIL_WEB_CLIENT_ID";
+      file = cfg.gmail.webClientIdFile;
+    };
+    gmail-web-client-secret = {
+      variable = "BILLETT_GMAIL_WEB_CLIENT_SECRET";
+      file = cfg.gmail.webClientSecretFile;
+    };
   };
 
   gmailFiles = [
     cfg.gmail.clientIdFile
     cfg.gmail.clientSecretFile
     cfg.gmail.refreshTokenFile
+  ];
+
+  gmailWebFiles = [
+    cfg.gmail.webClientIdFile
+    cfg.gmail.webClientSecretFile
   ];
 
   # IPv6 literals need brackets before the port.
@@ -96,6 +109,18 @@ in
       defaultText = lib.literalExpression ''"''${config.services.billett.stateDir}/billett.sqlite"'';
       readOnly = true;
       description = "The SQLite database the service uses.";
+    };
+
+    publicUrl = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "https://billett.example.com";
+      description = ''
+        Address the dashboard is reached at, passed as `BILLETT_PUBLIC_URL`.
+        The Gmail consent flow's redirect URI is this plus
+        `/api/gmail/callback`, which the Web application OAuth client has to
+        list. Required with `gmail.webClientIdFile`.
+      '';
     };
 
     environment = mkOption {
@@ -156,8 +181,24 @@ in
         description = ''
           File holding the Gmail refresh token from `billett gmail-auth`,
           passed as `BILLETT_GMAIL_REFRESH_TOKEN_FILE`. Gmail polling runs
-          when the client ID, secret and this token are all set.
+          when the client ID, secret and this token are all set. A grant made
+          from the dashboard takes precedence over it.
         '';
+      };
+      webClientIdFile = mkOption {
+        type = secretPath;
+        default = null;
+        description = ''
+          File holding the client ID of the Web application OAuth client,
+          passed as `BILLETT_GMAIL_WEB_CLIENT_ID_FILE`. With it the dashboard
+          offers "Reconnect Gmail", and polling runs even before a refresh
+          token exists. Needs `webClientSecretFile` and `publicUrl`.
+        '';
+      };
+      webClientSecretFile = mkOption {
+        type = secretPath;
+        default = null;
+        description = "File holding the Web application OAuth client secret, passed as `BILLETT_GMAIL_WEB_CLIENT_SECRET_FILE`.";
       };
     };
 
@@ -183,6 +224,14 @@ in
         assertion = lib.all (f: f == null) gmailFiles || lib.all (f: f != null) gmailFiles;
         message = "services.billett.gmail: set clientIdFile, clientSecretFile and refreshTokenFile together, or none of them.";
       }
+      {
+        assertion = lib.all (f: f == null) gmailWebFiles || lib.all (f: f != null) gmailWebFiles;
+        message = "services.billett.gmail: set webClientIdFile and webClientSecretFile together, or neither.";
+      }
+      {
+        assertion = cfg.gmail.webClientIdFile == null || cfg.publicUrl != null;
+        message = "services.billett.gmail.webClientIdFile needs services.billett.publicUrl for the consent redirect URI.";
+      }
     ];
 
     environment.systemPackages = lib.mkIf cfg.installCli [ cfg.package ];
@@ -197,6 +246,7 @@ in
         BILLETT_ADDR = listenAddress;
         BILLETT_DB = cfg.databasePath;
       }
+      // lib.optionalAttrs (cfg.publicUrl != null) { BILLETT_PUBLIC_URL = cfg.publicUrl; }
       // lib.mapAttrs' (name: c: lib.nameValuePair "${c.variable}_FILE" "%d/${name}") credentials
       // cfg.environment;
 
