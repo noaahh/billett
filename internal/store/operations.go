@@ -176,6 +176,49 @@ ON CONFLICT(source, external_id) DO UPDATE SET ingestion_id = excluded.ingestion
 	return nil
 }
 
+// GmailGrant returns the refresh token the dashboard's consent flow stored,
+// if there is one.
+func (s *Store) GmailGrant(ctx context.Context) (model.GmailGrant, bool, error) {
+	var grant model.GmailGrant
+	var connectedAt string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT client_id, refresh_token, connected_at FROM gmail_grant WHERE id = 1`,
+	).Scan(&grant.ClientID, &grant.RefreshToken, &connectedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.GmailGrant{}, false, nil
+	}
+	if err != nil {
+		return model.GmailGrant{}, false, fmt.Errorf("read Gmail grant: %w", err)
+	}
+	if grant.ConnectedAt, err = time.Parse(time.RFC3339, connectedAt); err != nil {
+		return model.GmailGrant{}, false, fmt.Errorf("read Gmail grant: connected_at: %w", err)
+	}
+	return grant, true, nil
+}
+
+// SaveGmailGrant replaces the stored grant: a new consent supersedes the
+// old one, whichever account it was for.
+func (s *Store) SaveGmailGrant(ctx context.Context, grant model.GmailGrant) error {
+	if grant.ClientID == "" || grant.RefreshToken == "" {
+		return fmt.Errorf("a Gmail grant needs a client ID and a refresh token")
+	}
+	if grant.ConnectedAt.IsZero() {
+		grant.ConnectedAt = time.Now()
+	}
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO gmail_grant (id, client_id, refresh_token, connected_at)
+VALUES (1, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    client_id = excluded.client_id,
+    refresh_token = excluded.refresh_token,
+    connected_at = excluded.connected_at
+`, grant.ClientID, grant.RefreshToken, grant.ConnectedAt.UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("save Gmail grant: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) PatchJourney(ctx context.Context, id string, patch model.JourneyPatch) (model.Journey, error) {
 	journey, err := s.GetJourney(ctx, id)
 	if err != nil {

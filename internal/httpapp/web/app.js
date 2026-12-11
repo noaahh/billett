@@ -26,6 +26,7 @@ const elements = {
   clearLedgerFilters: document.querySelector("#clear-ledger-filters"),
   emptyReset: document.querySelector("#empty-reset"),
   mailPollStatus: document.querySelector("#mail-poll-status"),
+  gmailConnect: document.querySelector("#gmail-connect"),
   ingestionAuditStatus: document.querySelector("#ingestion-audit-status"),
   journeyDialog: document.querySelector("#journey-dialog"),
   journeyForm: document.querySelector("#journey-form"),
@@ -199,23 +200,67 @@ document.addEventListener("keydown", (event) => {
   elements.ledgerSearch.select();
 });
 
+elements.gmailConnect.addEventListener("click", connectGmail);
+
+// The consent callback lands back here with the outcome in the query.
+function showGmailConsentOutcome() {
+  const params = new URLSearchParams(window.location.search);
+  const outcome = params.get("gmail");
+  if (!outcome) return;
+  window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+  if (outcome === "connected") {
+    setStatus("Gmail connected. Checking for receipts now.", "success");
+    // The first pass with the new grant runs right away; show its result.
+    window.setTimeout(loadIngestionStatus, 5000);
+  } else {
+    setStatus(`Gmail was not connected: ${params.get("reason") || "unknown error"}`, "error");
+  }
+}
+
+async function connectGmail() {
+  elements.gmailConnect.disabled = true;
+  try {
+    // A same-origin POST starts the consent; the server answers with
+    // Google's consent URL instead of redirecting a fetch cross-origin.
+    const response = await fetch("/api/gmail/connect", { method: "POST" });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Could not start the Gmail consent");
+    window.location.assign(result.consentUrl);
+  } catch (error) {
+    setStatus(error.message, "error");
+    elements.gmailConnect.disabled = false;
+  }
+}
+
+function formatCheckTime(value) {
+  const date = new Date(value);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (date.toDateString() === new Date().toDateString()) return time;
+  return `${date.toLocaleDateString([], { day: "numeric", month: "short" })} ${time}`;
+}
+
 function showMailPolling(polling) {
   const status = elements.mailPollStatus;
   status.title = polling.lastError || "";
+  const succeeded = polling.lastSuccessAt ? formatCheckTime(polling.lastSuccessAt) : "";
   if (!polling.configured) {
     status.textContent = "polling off";
     status.dataset.state = "disabled";
-  } else if (!polling.healthy) {
-    status.textContent = "polling failing, see logs";
+  } else if (polling.state === "never_connected") {
+    status.textContent = "not connected";
     status.dataset.state = "disabled";
-  } else if (polling.lastSuccessAt) {
-    const checked = new Date(polling.lastSuccessAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    status.textContent = polling.lastError ? `last checked ${checked}, last try failed` : `checked ${checked}`;
-    status.dataset.state = polling.lastError ? "disabled" : "ready";
+  } else if (polling.state === "failing" || !polling.healthy) {
+    status.textContent = succeeded ? `failing, last success ${succeeded}` : "failing, never succeeded";
+    status.dataset.state = "disabled";
+  } else if (succeeded) {
+    status.textContent = `connected, checked ${succeeded}`;
+    status.dataset.state = "ready";
   } else {
-    status.textContent = polling.lastError ? "first poll failed" : "starting";
-    status.dataset.state = polling.lastError ? "disabled" : "checking";
+    status.textContent = "connected, first check pending";
+    status.dataset.state = "checking";
   }
+  elements.gmailConnect.hidden = !polling.reconnectAvailable;
+  elements.gmailConnect.textContent = polling.state === "never_connected" ? "Connect Gmail" : "Reconnect Gmail";
 }
 
 async function loadIngestionStatus() {
@@ -1263,5 +1308,6 @@ function formatTravelTime(minutes) {
 
 buildSpendChart();
 buildModeChart();
+showGmailConsentOutcome();
 loadIngestionStatus();
 loadJourneys();

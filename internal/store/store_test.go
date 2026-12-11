@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +109,56 @@ func TestRouteQueueProgressAndGeometryCache(t *testing.T) {
 	}
 	if !found || string(cached) != string(geometry) {
 		t.Fatalf("cached geometry: found=%v value=%s", found, cached)
+	}
+}
+
+func TestGmailGrantIsStoredReplacedAndKeptAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "billett.sqlite")
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, found, err := database.GmailGrant(ctx); err != nil || found {
+		t.Fatalf("fresh database: found=%v err=%v", found, err)
+	}
+	if err := database.SaveGmailGrant(ctx, model.GmailGrant{ClientID: "web-id"}); err == nil {
+		t.Fatal("saved a grant without a refresh token")
+	}
+	first := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	if err := database.SaveGmailGrant(ctx, model.GmailGrant{ClientID: "web-id", RefreshToken: "token-1", ConnectedAt: first}); err != nil {
+		t.Fatal(err)
+	}
+	second := first.Add(48 * time.Hour)
+	if err := database.SaveGmailGrant(ctx, model.GmailGrant{ClientID: "web-id-2", RefreshToken: "token-2", ConnectedAt: second}); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	database, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	grant, found, err := database.GmailGrant(ctx)
+	if err != nil || !found {
+		t.Fatalf("after reopen: found=%v err=%v", found, err)
+	}
+	want := model.GmailGrant{ClientID: "web-id-2", RefreshToken: "token-2", ConnectedAt: second}
+	if grant != want {
+		t.Fatalf("grant = %+v, want %+v", grant, want)
+	}
+	var rows int
+	if err := database.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM gmail_grant`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("gmail_grant has %d rows (err %v), want 1", rows, err)
+	}
+	encoded, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "token-2") {
+		t.Fatalf("grant JSON carries the refresh token: %s", encoded)
 	}
 }

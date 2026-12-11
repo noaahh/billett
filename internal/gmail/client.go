@@ -26,8 +26,9 @@ const (
 	maxRawBytes     = 25 << 20
 )
 
-// Credentials identify an OAuth client of type "Desktop app" and the
-// refresh token that `billett gmail-auth` printed for it.
+// Credentials identify an OAuth client and a refresh token it issued: the
+// Desktop app client and the token `billett gmail-auth` printed, or the Web
+// application client and the token the dashboard's consent flow stored.
 type Credentials struct {
 	ClientID     string
 	ClientSecret string
@@ -42,23 +43,42 @@ func (c Credentials) Empty() bool {
 	return c.ClientID == "" && c.ClientSecret == "" && c.RefreshToken == ""
 }
 
+// CredentialSource supplies the credentials at the time of each call, so a
+// refresh token replaced while the server runs takes effect on the next one.
+type CredentialSource interface {
+	Credentials(ctx context.Context) (Credentials, error)
+}
+
+type staticCredentials Credentials
+
+func (c staticCredentials) Credentials(context.Context) (Credentials, error) {
+	return Credentials(c), nil
+}
+
 type Client struct {
-	Credentials Credentials
-	HTTPClient  *http.Client
-	TokenURL    string
-	APIURL      string
+	Source     CredentialSource
+	HTTPClient *http.Client
+	TokenURL   string
+	APIURL     string
 
 	mu          sync.Mutex
 	accessToken string
 	expiresAt   time.Time
+	// issuedFor is the grant the cached access token came from; another
+	// grant drops the cache.
+	issuedFor Credentials
 }
 
 func NewClient(credentials Credentials) *Client {
+	return NewClientFrom(staticCredentials(credentials))
+}
+
+func NewClientFrom(source CredentialSource) *Client {
 	return &Client{
-		Credentials: credentials,
-		HTTPClient:  &http.Client{Timeout: 30 * time.Second},
-		TokenURL:    DefaultTokenURL,
-		APIURL:      DefaultAPIURL,
+		Source:     source,
+		HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		TokenURL:   DefaultTokenURL,
+		APIURL:     DefaultAPIURL,
 	}
 }
 
@@ -142,20 +162,26 @@ func (c *Client) get(ctx context.Context, path string, into any) error {
 }
 
 func (c *Client) token(ctx context.Context) (string, error) {
+	credentials, err := c.Source.Credentials(ctx)
+	if err != nil {
+		return "", err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.accessToken != "" && time.Now().Before(c.expiresAt) {
+	if c.accessToken != "" && c.issuedFor == credentials && time.Now().Before(c.expiresAt) {
 		return c.accessToken, nil
 	}
+	c.accessToken = ""
 	result, err := requestToken(ctx, c.HTTPClient, c.TokenURL, url.Values{
 		"grant_type":    {"refresh_token"},
-		"client_id":     {c.Credentials.ClientID},
-		"client_secret": {c.Credentials.ClientSecret},
-		"refresh_token": {c.Credentials.RefreshToken},
+		"client_id":     {credentials.ClientID},
+		"client_secret": {credentials.ClientSecret},
+		"refresh_token": {credentials.RefreshToken},
 	})
 	if err != nil {
 		return "", fmt.Errorf("refresh Gmail access token: %w", err)
 	}
+	c.issuedFor = credentials
 	c.accessToken = result.AccessToken
 	// Refresh a minute early so a token never expires mid-request.
 	c.expiresAt = time.Now().Add(time.Duration(result.ExpiresIn)*time.Second - time.Minute)
@@ -186,7 +212,7 @@ func requestToken(ctx context.Context, client *http.Client, tokenURL string, val
 	}
 	if response.StatusCode != http.StatusOK {
 		// invalid_grant here means the refresh token was revoked or expired:
-		// run `billett gmail-auth` again.
+		// reconnect Gmail from the dashboard or run `billett gmail-auth` again.
 		return tokenResponse{}, fmt.Errorf("token endpoint returned %s: %s", response.Status, apiErrorMessage(body))
 	}
 	var result tokenResponse
