@@ -69,3 +69,9 @@ type JourneyPatch struct {
 	TimeSource       *string `json:"timeSource"`
 	Notes            *string `json:"notes"`
 }
+
+// JourneyUpdate is one journey's patch in a bulk update.
+type JourneyUpdate struct {
+	ID string `json:"id"`
+	JourneyPatch
+}

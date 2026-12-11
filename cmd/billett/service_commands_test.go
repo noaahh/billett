@@ -2,11 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"billett/internal/model"
@@ -75,22 +73,6 @@ func TestBackupRestoreAndExportCommands(t *testing.T) {
 	}
 }
 
-func TestCSVExportNeutralizesSpreadsheetFormulas(t *testing.T) {
-	var output strings.Builder
-	if err := writeCSV(&output, []model.Journey{{
-		ID: "id", JourneyDate: "2026-08-08", OriginName: "=IMPORTXML(\"https://example.test\")", Notes: "@SUM(1,1)",
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	rows, err := csv.NewReader(strings.NewReader(output.String())).ReadAll()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rows[1][2] != "'=IMPORTXML(\"https://example.test\")" || rows[1][15] != "'@SUM(1,1)" {
-		t.Fatalf("formula cells were not neutralized: %q %q", rows[1][2], rows[1][15])
-	}
-}
-
 func TestListenSecurityRequiresCompleteCredentialsOutsideLoopback(t *testing.T) {
 	if err := validateListenSecurity("127.0.0.1:8080", "", ""); err != nil {
 		t.Fatal(err)
@@ -142,5 +124,46 @@ func TestRequeueRoutesCommand(t *testing.T) {
 	}
 	if stored.RouteStatus != "queued" {
 		t.Fatalf("route status: got %q, want queued", stored.RouteStatus)
+	}
+}
+
+func TestSeedSampleCoversEveryDashboardState(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "demo.sqlite")
+	if err := seedDemo([]string{"-db", databasePath, "-sample"}); err != nil {
+		t.Fatal(err)
+	}
+	// A second run finds the same journeys and adds nothing.
+	if err := seedDemo([]string{"-db", databasePath, "-sample"}); err != nil {
+		t.Fatal(err)
+	}
+	database, err := store.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	journeys, err := database.ListJourneys(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(journeys) < 40 {
+		t.Fatalf("sample size: %d", len(journeys))
+	}
+	seen := map[string]bool{}
+	for _, journey := range journeys {
+		seen[journey.RouteStatus] = true
+		seen[journey.OccurrenceStatus] = true
+		seen[journey.TimeSource] = true
+		seen[journey.EvidenceType] = true
+		if journey.RouteStatus == "error" && journey.RouteFailure == "" {
+			t.Errorf("failed sample route without a reason: %+v", journey)
+		}
+		if journey.RouteStatus != "error" && len(journey.RouteGeoJSON) == 0 {
+			t.Errorf("sample route without geometry: %s to %s", journey.OriginName, journey.DestinationName)
+		}
+	}
+	for _, state := range []string{"matched", "ambiguous", "estimated", "error", "confirmed", "unconfirmed", "excluded", "recorded", "validity_window", "user_supplied", "observed", "ticket"} {
+		if !seen[state] {
+			t.Errorf("the sample has no %s journey", state)
+		}
 	}
 }

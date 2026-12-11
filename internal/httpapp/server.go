@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"billett/internal/export"
 	"billett/internal/gmail"
 	"billett/internal/ingest"
 	"billett/internal/mailpoll"
@@ -281,13 +282,16 @@ func (s *Server) Handler() http.Handler {
 	public.HandleFunc("GET /api/health", s.health)
 	protected := http.NewServeMux()
 	protected.HandleFunc("GET /api/journeys", s.listJourneys)
+	protected.HandleFunc("PATCH /api/journeys", s.patchJourneys)
 	protected.HandleFunc("PATCH /api/journeys/{id}", s.patchJourney)
+	protected.HandleFunc("GET /api/export", s.exportJourneys)
 	protected.HandleFunc("DELETE /api/journeys/{id}", s.deleteJourney)
 	protected.HandleFunc("POST /api/import", s.importUpload)
 	protected.HandleFunc("GET /api/ingestions", s.listIngestions)
 	protected.HandleFunc("POST /api/journeys/{id}/match-route", s.matchRoute)
 	protected.HandleFunc("POST /api/routes/requeue", s.requeueRoutes)
 	protected.HandleFunc("POST /api/gmail/connect", s.beginGmailConsent)
+	protected.HandleFunc("POST /api/gmail/poll", s.checkGmailNow)
 	protected.HandleFunc("GET "+gmail.CallbackPath, s.finishGmailConsent)
 	protected.HandleFunc("/", s.serveWeb)
 	public.Handle("/", s.requireAuthentication(s.requireSameOrigin(protected)))
@@ -416,6 +420,65 @@ func (s *Server) patchJourney(writer http.ResponseWriter, request *http.Request)
 	writeJSON(writer, http.StatusOK, map[string]any{"journey": journey})
 }
 
+// patchJourneys applies a list of journey patches in one transaction, so the
+// dashboard confirms or excludes a selection with one request, reports one
+// result, and undoes it with one more. Each item is the body of
+// PATCH /api/journeys/{id} plus the journey's id.
+func (s *Server) patchJourneys(writer http.ResponseWriter, request *http.Request) {
+	var body struct {
+		Journeys []model.JourneyUpdate `json:"journeys"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(request.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&body); err != nil {
+		writeError(writer, http.StatusBadRequest, fmt.Errorf("decode journey updates: %w", err))
+		return
+	}
+	journeys, err := s.store.PatchJourneys(request.Context(), body.Journeys)
+	if err != nil {
+		writeError(writer, http.StatusBadRequest, err)
+		return
+	}
+	s.wakeRouteWorker()
+	writeJSON(writer, http.StatusOK, map[string]any{"journeys": journeys})
+}
+
+// exportJourneys downloads the whole journey log, as `billett export` writes
+// it.
+func (s *Server) exportJourneys(writer http.ResponseWriter, request *http.Request) {
+	format := request.URL.Query().Get("format")
+	if format == "" {
+		format = "json"
+	}
+	if !export.Supported(format) {
+		writeError(writer, http.StatusBadRequest, fmt.Errorf("format must be json, csv, or geojson"))
+		return
+	}
+	journeys, err := s.store.ListJourneys(request.Context())
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, err)
+		return
+	}
+	filename := fmt.Sprintf("billett-journeys-%s.%s", time.Now().Format("2006-01-02"), format)
+	writer.Header().Set("Content-Type", export.ContentType(format))
+	writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	if err := export.Write(writer, format, journeys); err != nil {
+		s.logger.Printf("export journeys: %v", err)
+	}
+}
+
+// checkGmailNow runs a polling pass right away instead of waiting for the
+// interval. Passes skip messages they already handled, so asking twice is
+// harmless.
+func (s *Server) checkGmailNow(writer http.ResponseWriter, _ *http.Request) {
+	if s.mailPoller == nil {
+		writeError(writer, http.StatusConflict, fmt.Errorf("Gmail polling is not configured"))
+		return
+	}
+	s.wakeMailPoller()
+	writeJSON(writer, http.StatusAccepted, map[string]any{"checking": true})
+}
+
 func (s *Server) deleteJourney(writer http.ResponseWriter, request *http.Request) {
 	if request.Header.Get("X-Billett-Confirm-Delete") != "delete" {
 		writeError(writer, http.StatusPreconditionFailed, fmt.Errorf("set X-Billett-Confirm-Delete to delete"))
@@ -530,6 +593,11 @@ func (s *Server) serveWeb(writer http.ResponseWriter, request *http.Request) {
 		writeError(writer, http.StatusNotFound, fmt.Errorf("not found"))
 		return
 	}
+	// The dashboard is several ES modules that import each other. Embedded
+	// files carry no modification time, so a browser would otherwise cache
+	// them by heuristic and could mix modules from two versions after an
+	// upgrade. They are small; asking every time is cheap.
+	writer.Header().Set("Cache-Control", "no-cache")
 	s.web.ServeHTTP(writer, request)
 }
 
