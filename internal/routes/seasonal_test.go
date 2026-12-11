@@ -207,3 +207,17 @@ func TestMatcherRefusesTicketWithoutRoute(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestViaStationsKeepsTheEndsWithinTheRouterLimit(t *testing.T) {
+	cases := map[string][]string{
+		"":             nil,
+		"Wohlen":       {"Wohlen"},
+		"Wohlen|Aarau": {"Wohlen", "Aarau"},
+		"Wohlen|Brugg": {"Wohlen", "Aarau", "Lenzburg", "Brugg"},
+	}
+	for want, via := range cases {
+		if got := strings.Join(viaStations(via), "|"); got != want {
+			t.Errorf("viaStations(%q) = %q, want %q", via, got, want)
+		}
+	}
+}

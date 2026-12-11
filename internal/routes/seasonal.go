@@ -14,11 +14,16 @@ import (
 )
 
 // maxViaStations is how many via stations transport.opendata.ch accepts.
-const maxViaStations = 5
+// Its documentation says five, but on 2026-12-11 three were refused with
+// "Invalid via count (max 2 allowed)".
+const maxViaStations = 2
 
+// viaStations keeps the first and last via stations of a longer list: they
+// pin where the route leaves the origin's line and joins the destination's,
+// and the stations between mostly follow from them.
 func viaStations(via []string) []string {
 	if len(via) > maxViaStations {
-		return via[:maxViaStations]
+		return []string{via[0], via[len(via)-1]}
 	}
 	return via
 }
