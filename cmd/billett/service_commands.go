@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,12 +10,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
+	"billett/internal/export"
 	"billett/internal/ingest"
-	"billett/internal/model"
 	"billett/internal/store"
 )
 
@@ -238,17 +236,10 @@ func exportJourneys(arguments []string) error {
 		return err
 	}
 	defer file.Close()
-	switch *format {
-	case "json":
-		err = json.NewEncoder(file).Encode(map[string]any{"version": 1, "journeys": journeys})
-	case "csv":
-		err = writeCSV(file, journeys)
-	case "geojson":
-		err = writeGeoJSON(file, journeys)
-	default:
+	if !export.Supported(*format) {
 		return fmt.Errorf("--format must be json, csv, or geojson")
 	}
-	if err != nil {
+	if err := export.Write(file, *format, journeys); err != nil {
 		return fmt.Errorf("write export: %w", err)
 	}
 	if err := file.Sync(); err != nil {
@@ -256,63 +247,6 @@ func exportJourneys(arguments []string) error {
 	}
 	fmt.Printf("exported %d journey(s): %s\n", len(journeys), *output)
 	return nil
-}
-
-func writeCSV(writer io.Writer, journeys []model.Journey) error {
-	csvWriter := csv.NewWriter(writer)
-	if err := csvWriter.Write([]string{"id", "date", "origin", "destination", "valid_from", "valid_to", "evidence_type", "occurrence_status", "time_source", "fare_product", "price_cents", "currency", "route_status", "route_provider", "route_confidence", "notes"}); err != nil {
-		return err
-	}
-	for _, journey := range journeys {
-		if err := csvWriter.Write([]string{spreadsheetSafe(journey.ID), spreadsheetSafe(journey.JourneyDate), spreadsheetSafe(journey.OriginName),
-			spreadsheetSafe(journey.DestinationName), spreadsheetSafe(journey.ValidFrom), spreadsheetSafe(journey.ValidTo), spreadsheetSafe(journey.EvidenceType),
-			spreadsheetSafe(journey.OccurrenceStatus), spreadsheetSafe(journey.TimeSource), spreadsheetSafe(journey.FareProduct),
-			strconv.FormatInt(journey.PriceCents, 10), journey.Currency, journey.RouteStatus,
-			spreadsheetSafe(journey.RouteProvider), strconv.FormatFloat(journey.RouteConfidence, 'f', -1, 64), spreadsheetSafe(journey.Notes)}); err != nil {
-			return err
-		}
-	}
-	csvWriter.Flush()
-	return csvWriter.Error()
-}
-
-func spreadsheetSafe(value string) string {
-	trimmed := strings.TrimLeft(value, " \t\r\n")
-	if trimmed == "" || !strings.ContainsRune("=+-@", rune(trimmed[0])) {
-		return value
-	}
-	return "'" + value
-}
-
-func writeGeoJSON(writer io.Writer, journeys []model.Journey) error {
-	features := make([]map[string]any, 0)
-	for _, journey := range journeys {
-		if len(journey.RouteGeoJSON) == 0 {
-			continue
-		}
-		var collection struct {
-			Features []map[string]any `json:"features"`
-		}
-		if json.Unmarshal(journey.RouteGeoJSON, &collection) != nil {
-			continue
-		}
-		for _, feature := range collection.Features {
-			properties, _ := feature["properties"].(map[string]any)
-			if properties == nil {
-				properties = make(map[string]any)
-			}
-			properties["journeyId"] = journey.ID
-			properties["date"] = journey.JourneyDate
-			properties["origin"] = journey.OriginName
-			properties["destination"] = journey.DestinationName
-			properties["evidenceType"] = journey.EvidenceType
-			properties["occurrenceStatus"] = journey.OccurrenceStatus
-			properties["routeProvider"] = journey.RouteProvider
-			feature["properties"] = properties
-			features = append(features, feature)
-		}
-	}
-	return json.NewEncoder(writer).Encode(map[string]any{"type": "FeatureCollection", "features": features})
 }
 
 func writeJSONFile(path string, value any) error {
