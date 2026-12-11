@@ -43,7 +43,7 @@ export function corridors(journeys) {
   const entries = new Map();
   const newestFirst = [...journeys].sort((left, right) => right.journeyDate.localeCompare(left.journeyDate));
   for (const journey of newestFirst) {
-    if (!J.isConfirmed(journey) || J.isNetwork(journey)) continue;
+    if (!J.isConfirmed(journey) || J.isNetwork(journey) || J.isSupplement(journey)) continue;
     const key = corridorKey(journey);
     let entry = entries.get(key);
     if (!entry) {

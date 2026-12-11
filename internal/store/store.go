@@ -306,7 +306,7 @@ func (s *Store) InsertJourney(ctx context.Context, journey model.Journey) (model
 	if journey.Coverage == "" {
 		journey.Coverage = model.CoverageRoute
 	}
-	if journey.Coverage == model.CoverageNetwork {
+	if !model.HasOwnRoute(journey.Coverage) {
 		journey.RouteStatus = model.RouteNotApplicable
 	}
 	if err := journey.ValidateStations(); err != nil {
@@ -427,7 +427,7 @@ func (s *Store) QueueRoute(ctx context.Context, id string) (model.Journey, error
 	if err != nil {
 		return model.Journey{}, err
 	}
-	if current.Coverage == model.CoverageNetwork {
+	if !model.HasOwnRoute(current.Coverage) {
 		return model.Journey{}, ErrNoFixedRoute
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -435,7 +435,7 @@ func (s *Store) QueueRoute(ctx context.Context, id string) (model.Journey, error
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE id = ? AND coverage <> 'network'
+WHERE id = ? AND coverage = 'route'
 `, now, id)
 	if err != nil {
 		return model.Journey{}, fmt.Errorf("queue route: %w", err)
@@ -456,7 +456,7 @@ func (s *Store) RequeueIncompleteRoutes(ctx context.Context) error {
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status IN ('pending', 'matching') AND coverage <> 'network'
+WHERE route_status IN ('pending', 'matching') AND coverage = 'route'
 `, now)
 	if err != nil {
 		return fmt.Errorf("requeue incomplete routes: %w", err)
@@ -472,7 +472,7 @@ func (s *Store) QueuePendingRoutes(ctx context.Context) (int64, error) {
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status = 'pending' AND coverage <> 'network'
+WHERE route_status = 'pending' AND coverage = 'route'
 `, now)
 	if err != nil {
 		return 0, fmt.Errorf("queue pending routes: %w", err)
@@ -506,7 +506,7 @@ func (s *Store) RequeueRoutes(ctx context.Context, scope string) (int64, error) 
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status NOT IN ('queued', 'matching') AND coverage <> 'network'`+condition, now)
+WHERE route_status NOT IN ('queued', 'matching') AND coverage = 'route'`+condition, now)
 	if err != nil {
 		return 0, fmt.Errorf("requeue routes: %w", err)
 	}
@@ -535,7 +535,7 @@ func (s *Store) ClaimNextRoute(ctx context.Context) (model.Journey, bool, error)
 	var id string
 	err = tx.QueryRowContext(ctx, `
 SELECT id FROM journeys
-WHERE route_status = 'queued' AND coverage <> 'network'
+WHERE route_status = 'queued' AND coverage = 'route'
 ORDER BY updated_at, created_at, id
 LIMIT 1
 `).Scan(&id)

@@ -10,7 +10,7 @@ It reads EasyRide receipts and SBB online purchases from Gmail, a Takeout archiv
 | --- | --- | --- |
 | ![Review: tickets to confirm, timing to check, failed routes](docs/screenshots/review.png) | ![Map: corridors weighted by trips](docs/screenshots/map.png) | ![The journey log at phone width](docs/screenshots/phone.png) |
 
-Distance, time and the map count only trips that happened: EasyRide rides, and tickets once you confirm you travelled. Spend counts every ticket you bought, also those you mark as not travelled. A day pass such as a Tageskarte counts in spend but has no route, so it is never mapped.
+Distance, time and the map count only trips that happened: EasyRide rides, and tickets once you confirm you travelled. Spend counts every ticket you bought, also those you mark as not travelled. A day pass such as a Tageskarte counts in spend but has no route, so it is never mapped. A bicycle ticket or reservation bought with your ticket counts in spend and adds no second trip.
 
 ## Quick start
 

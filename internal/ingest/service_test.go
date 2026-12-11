@@ -69,3 +69,22 @@ func TestImportRejectsOversizedMessage(t *testing.T) {
 		t.Fatalf("oversized error: %v", err)
 	}
 }
+
+func TestImportRejectsOrderWithoutTicket(t *testing.T) {
+	database, err := store.Open(filepath.Join(t.TempDir(), "billett.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	subscription := []byte("From: SBB <noreply@example.test>\nSubject: Ihr Online-Kauf bei der SBB\n" +
+		"Content-Type: text/plain; charset=UTF-8\n\n+++ Ihr Online-Kauf bei der SBB\n" +
+		"Bestell-Nr.: 7000000009\nHalbtax\nCHF 190.00\n")
+	result, err := (&Service{Store: database}).Import(context.Background(), subscription, Source{Kind: "test", Name: "subscription.eml"})
+	if err == nil {
+		t.Fatal("a subscription order was imported")
+	}
+	// Rejected, not failed: no later parser can find a journey in it.
+	if result.Ingestion.Status != "rejected" || result.Created != 0 {
+		t.Fatalf("ingestion: %+v", result)
+	}
+}

@@ -226,7 +226,7 @@ func (s *Store) ReparseJourney(ctx context.Context, parsed model.Journey) (Repar
 	outcome := ReparseOutcome{Changed: journeyValuesDiffer(existing, merged)}
 	routeClause := ""
 	switch {
-	case merged.Coverage == model.CoverageNetwork:
+	case !model.HasOwnRoute(merged.Coverage):
 		routeClause = `, route_status = 'not_applicable', route_progress = 0, route_progress_message = '',
     route_provider = '', route_confidence = 0, route_summary = '', route_geojson = '',
     route_external_notice = '', route_cache_hits = 0, route_data_version = '',
