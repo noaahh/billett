@@ -188,8 +188,12 @@ func fetchGmail(arguments []string) error {
 	databasePath := flags.String("db", envOr("BILLETT_DB", "./data/billett.sqlite"), "SQLite database path")
 	rawArchiveDir := flags.String("raw-archive", os.Getenv("BILLETT_RAW_ARCHIVE_DIR"), "optional private raw email archive directory")
 	since := flags.String("since", "", "import receipts received on or after this date (YYYY-MM-DD); default: the lookback window")
+	reparse := flags.Bool("reparse", false, "parse messages handled before again and update their journeys in place, keeping edits and confirmations")
 	if err := flags.Parse(arguments); err != nil {
 		return err
+	}
+	if *reparse && *since == "" {
+		return fmt.Errorf("--reparse needs --since, the date of the oldest receipt to parse again")
 	}
 	database, err := store.Open(*databasePath)
 	if err != nil {
@@ -209,6 +213,12 @@ func fetchGmail(arguments []string) error {
 		if from, err = time.Parse("2006-01-02", *since); err != nil {
 			return fmt.Errorf("parse -since: %w", err)
 		}
+	}
+	if *reparse {
+		report, err := poller.ReparseSince(context.Background(), from)
+		fmt.Printf("matched %d, reparsed %d message(s): %d journey(s) updated, %d created, %d route(s) queued, %d need review\n",
+			report.Matched, report.Reparsed, report.Updated, report.Journeys, report.Requeued, report.Rejected)
+		return err
 	}
 	report, err := poller.PollSince(context.Background(), from)
 	fmt.Printf("matched %d, new %d, imported %d message(s) with %d journey(s), %d need review\n",

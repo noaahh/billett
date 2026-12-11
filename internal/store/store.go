@@ -23,7 +23,7 @@ type Store struct {
 	path string
 }
 
-const CurrentSchemaVersion = 5
+const CurrentSchemaVersion = 6
 
 func Open(path string) (*Store, error) {
 	if path == "" {
@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		{version: 3, name: "ingestion audit ledger", apply: s.migrateIngestionLedger},
 		{version: 4, name: "polled mail ledger", apply: s.migratePolledMessages},
 		{version: 5, name: "gmail grant", apply: s.migrateGmailGrant},
+		{version: 6, name: "ticket via, coverage and owner edits", apply: s.migrateTicketRoutes},
 	}
 	for _, migration := range migrations {
 		var applied int
@@ -302,11 +303,21 @@ func (s *Store) InsertJourney(ctx context.Context, journey model.Journey) (model
 	if journey.TimeSource == "" {
 		journey.TimeSource = "recorded"
 	}
+	if journey.Coverage == "" {
+		journey.Coverage = model.CoverageRoute
+	}
+	if journey.Coverage == model.CoverageNetwork {
+		journey.RouteStatus = model.RouteNotApplicable
+	}
+	if err := journey.ValidateStations(); err != nil {
+		return model.Journey{}, false, err
+	}
 
 	result, err := s.db.ExecContext(ctx, `
 INSERT OR IGNORE INTO journeys (
     id, ingestion_id, source_hash, source_filename, message_id, email_subject, sender,
     order_number, reference_number, journey_date, origin_name, destination_name,
+    via, coverage, edited_fields,
     valid_from, valid_to, travel_class, fare_product, fare_detail, fare_reduction,
     payment_method, price_cents, currency, evidence_type, occurrence_status,
     time_source, notes, route_status, route_progress,
@@ -314,10 +325,11 @@ INSERT OR IGNORE INTO journeys (
     route_geojson, route_external_notice, route_cache_hits, route_data_version,
     route_time_estimated,
     created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `, journey.ID, journey.IngestionID, journey.SourceHash, journey.SourceFilename, journey.MessageID,
 		journey.EmailSubject, journey.Sender, journey.OrderNumber, journey.ReferenceNumber,
-		journey.JourneyDate, journey.OriginName, journey.DestinationName, journey.ValidFrom,
+		journey.JourneyDate, journey.OriginName, journey.DestinationName,
+		encodeList(journey.Via), journey.Coverage, encodeList(journey.EditedFields), journey.ValidFrom,
 		journey.ValidTo, journey.TravelClass, journey.FareProduct, journey.FareDetail,
 		journey.FareReduction, journey.PaymentMethod, journey.PriceCents, journey.Currency,
 		journey.EvidenceType, journey.OccurrenceStatus, journey.TimeSource, journey.Notes,
@@ -406,13 +418,24 @@ func routeCompletionMessage(status string) string {
 	return "Route matched"
 }
 
+// ErrNoFixedRoute refuses route matching for a ticket without a route, such
+// as a day pass.
+var ErrNoFixedRoute = errors.New("this ticket has no fixed route to match")
+
 func (s *Store) QueueRoute(ctx context.Context, id string) (model.Journey, error) {
+	current, err := s.GetJourney(ctx, id)
+	if err != nil {
+		return model.Journey{}, err
+	}
+	if current.Coverage == model.CoverageNetwork {
+		return model.Journey{}, ErrNoFixedRoute
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	result, err := s.db.ExecContext(ctx, `
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE id = ?
+WHERE id = ? AND coverage <> 'network'
 `, now, id)
 	if err != nil {
 		return model.Journey{}, fmt.Errorf("queue route: %w", err)
@@ -433,7 +456,7 @@ func (s *Store) RequeueIncompleteRoutes(ctx context.Context) error {
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status IN ('pending', 'matching')
+WHERE route_status IN ('pending', 'matching') AND coverage <> 'network'
 `, now)
 	if err != nil {
 		return fmt.Errorf("requeue incomplete routes: %w", err)
@@ -449,7 +472,7 @@ func (s *Store) QueuePendingRoutes(ctx context.Context) (int64, error) {
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status = 'pending'
+WHERE route_status = 'pending' AND coverage <> 'network'
 `, now)
 	if err != nil {
 		return 0, fmt.Errorf("queue pending routes: %w", err)
@@ -483,7 +506,7 @@ func (s *Store) RequeueRoutes(ctx context.Context, scope string) (int64, error) 
 UPDATE journeys
 SET route_status = 'queued', route_progress = 0,
     route_progress_message = 'Waiting for route matcher', updated_at = ?
-WHERE route_status NOT IN ('queued', 'matching')`+condition, now)
+WHERE route_status NOT IN ('queued', 'matching') AND coverage <> 'network'`+condition, now)
 	if err != nil {
 		return 0, fmt.Errorf("requeue routes: %w", err)
 	}
@@ -512,7 +535,7 @@ func (s *Store) ClaimNextRoute(ctx context.Context) (model.Journey, bool, error)
 	var id string
 	err = tx.QueryRowContext(ctx, `
 SELECT id FROM journeys
-WHERE route_status = 'queued'
+WHERE route_status = 'queued' AND coverage <> 'network'
 ORDER BY updated_at, created_at, id
 LIMIT 1
 `).Scan(&id)
@@ -619,6 +642,7 @@ func (s *Store) findDuplicate(ctx context.Context, sourceHash, messageID string)
 const selectColumns = `
 SELECT id, ingestion_id, source_hash, source_filename, message_id, email_subject, sender,
        order_number, reference_number, journey_date, origin_name, destination_name,
+       via, coverage, edited_fields,
        valid_from, valid_to, travel_class, fare_product, fare_detail, fare_reduction,
        payment_method, price_cents, currency, evidence_type, occurrence_status,
        time_source, notes, route_status, route_progress,
@@ -634,12 +658,13 @@ type scanner interface {
 
 func scanJourney(row scanner) (model.Journey, error) {
 	var journey model.Journey
-	var routeGeoJSON string
+	var routeGeoJSON, via, editedFields string
 	err := row.Scan(
 		&journey.ID, &journey.IngestionID, &journey.SourceHash, &journey.SourceFilename, &journey.MessageID,
 		&journey.EmailSubject, &journey.Sender, &journey.OrderNumber,
 		&journey.ReferenceNumber, &journey.JourneyDate, &journey.OriginName,
-		&journey.DestinationName, &journey.ValidFrom, &journey.ValidTo,
+		&journey.DestinationName, &via, &journey.Coverage, &editedFields,
+		&journey.ValidFrom, &journey.ValidTo,
 		&journey.TravelClass, &journey.FareProduct, &journey.FareDetail,
 		&journey.FareReduction, &journey.PaymentMethod, &journey.PriceCents,
 		&journey.Currency, &journey.EvidenceType, &journey.OccurrenceStatus,
@@ -653,6 +678,8 @@ func scanJourney(row scanner) (model.Journey, error) {
 	if err != nil {
 		return model.Journey{}, err
 	}
+	journey.Via = decodeList(via)
+	journey.EditedFields = decodeList(editedFields)
 	if routeGeoJSON != "" && json.Valid([]byte(routeGeoJSON)) {
 		journey.RouteGeoJSON = json.RawMessage(routeGeoJSON)
 	}

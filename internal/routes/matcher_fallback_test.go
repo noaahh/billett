@@ -72,7 +72,7 @@ func TestMatcherFallsBackWhenTimetableWindowExcludesRecentDate(t *testing.T) {
 		if len(requested) == 1 {
 			return jsonResponse(request, http.StatusBadRequest, productionWindowBody), nil
 		}
-		return jsonResponse(request, http.StatusOK, walkAndS23("2026-12-20T10:12:00+01:00", "2026-12-20T10:42:00+01:00")), nil
+		return jsonResponse(request, http.StatusOK, walkAndS23("2026-12-06T10:12:00+01:00", "2026-12-06T10:42:00+01:00")), nil
 	})}
 	matcher := NewMatcher("")
 	matcher.Client = client
@@ -89,14 +89,15 @@ func TestMatcherFallsBackWhenTimetableWindowExcludesRecentDate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 2026-11-29 is a Sunday; a week from the clock, the next Sunday is 20 December.
-	if len(requested) != 2 || requested[1] != "2026-12-20 10:08" {
-		t.Fatalf("requests: got %q, want the journey date, then 2026-12-20 10:08", requested)
+	// 2026-11-29 is a Sunday; the nearest Sunday to it in the loaded window,
+	// a day inside its start, is 6 December.
+	if len(requested) != 2 || requested[1] != "2026-12-06 10:08" {
+		t.Fatalf("requests: got %q, want the journey date, then 2026-12-06 10:08", requested)
 	}
 	if update.Status != "estimated" || !update.TimeEstimated {
 		t.Fatalf("status: got %q, time estimated %v", update.Status, update.TimeEstimated)
 	}
-	if update.DataVersion != "current-timetable:2026-12-20" {
+	if update.DataVersion != "current-timetable:2026-12-06" {
 		t.Fatalf("data version: got %q", update.DataVersion)
 	}
 	if !strings.Contains(update.Summary, "not published") {
@@ -113,7 +114,7 @@ func TestMatcherFallsBackForDateAfterTimetableWindow(t *testing.T) {
 			body := strings.ReplaceAll(productionWindowBody, "2026-11-29 09:08", "2027-06-01 06:30")
 			return jsonResponse(request, http.StatusBadRequest, body), nil
 		}
-		return jsonResponse(request, http.StatusOK, walkAndS23("2026-12-22T08:31:00+01:00")), nil
+		return jsonResponse(request, http.StatusOK, walkAndS23("2027-02-09T08:31:00+01:00")), nil
 	})}
 	matcher := NewMatcher("")
 	matcher.Client = client
@@ -128,8 +129,10 @@ func TestMatcherFallsBackForDateAfterTimetableWindow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(requested) != 2 || requested[1] != "2026-12-22 08:30" {
-		t.Fatalf("requests: got %q, want the journey date, then Tuesday 2026-12-22 08:30", requested)
+	// June is nearer the last usable date, sixty days ahead, than the
+	// window's start.
+	if len(requested) != 2 || requested[1] != "2027-02-09 08:30" {
+		t.Fatalf("requests: got %q, want the journey date, then Tuesday 2027-02-09 08:30", requested)
 	}
 	if update.Status != "estimated" {
 		t.Fatalf("status: got %q", update.Status)

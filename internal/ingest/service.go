@@ -28,6 +28,10 @@ type Result struct {
 	Ingestion model.Ingestion `json:"ingestion"`
 	Journeys  []model.Journey `json:"journeys"`
 	Created   int             `json:"createdCount"`
+	// Updated and Requeued count stored journeys that Reparse changed and
+	// sent back to route matching.
+	Updated  int `json:"updatedCount,omitempty"`
+	Requeued int `json:"requeuedCount,omitempty"`
 }
 
 type Service struct {
@@ -36,6 +40,18 @@ type Service struct {
 }
 
 func (s *Service) Import(ctx context.Context, raw []byte, source Source) (Result, error) {
+	return s.ingest(ctx, raw, source, false)
+}
+
+// Reparse parses a message that may have been imported before with the
+// current parser. Its stored journeys take the new values in place, keeping
+// the owner's confirmations, notes and edits (store.ReparseJourney); tickets
+// that failed to parse before are created.
+func (s *Service) Reparse(ctx context.Context, raw []byte, source Source) (Result, error) {
+	return s.ingest(ctx, raw, source, true)
+}
+
+func (s *Service) ingest(ctx context.Context, raw []byte, source Source, reparse bool) (Result, error) {
 	if len(raw) == 0 {
 		return Result{}, fmt.Errorf("email is empty")
 	}
@@ -78,7 +94,12 @@ func (s *Service) Import(ctx context.Context, raw []byte, source Source) (Result
 		if !emailparse.IsSupportedSubject(subject) {
 			status = "rejected"
 		}
-		finished, finishErr := s.Store.FinishIngestion(ctx, ingestion.ID, status, 0, 0, parseErr.Error(), rawArchived)
+		kept := 0
+		if reparse {
+			// Journeys stored from an earlier parse stay, and so does their count.
+			kept = ingestion.CreatedCount
+		}
+		finished, finishErr := s.Store.FinishIngestion(ctx, ingestion.ID, status, 0, kept, parseErr.Error(), rawArchived)
 		if finishErr != nil {
 			return Result{Ingestion: ingestion}, fmt.Errorf("parse email: %v; save ingestion result: %w", parseErr, finishErr)
 		}
@@ -86,28 +107,52 @@ func (s *Service) Import(ctx context.Context, raw []byte, source Source) (Result
 	}
 
 	stored := make([]model.Journey, 0, len(parsed))
-	createdCount := 0
+	result := Result{}
 	for _, journey := range parsed {
 		journey.IngestionID = ingestion.ID
-		item, created, insertErr := s.Store.InsertJourney(ctx, journey)
-		if insertErr != nil {
-			finished, _ := s.Store.FinishIngestion(ctx, ingestion.ID, "failed", len(parsed), createdCount, insertErr.Error(), rawArchived)
-			return Result{Ingestion: finished, Journeys: stored, Created: createdCount}, insertErr
+		var item model.Journey
+		var created bool
+		var storeErr error
+		if reparse {
+			var outcome store.ReparseOutcome
+			outcome, storeErr = s.Store.ReparseJourney(ctx, journey)
+			item, created = outcome.Journey, outcome.Created
+			if outcome.Changed && !created {
+				result.Updated++
+			}
+			if outcome.Requeued {
+				result.Requeued++
+			}
+		} else {
+			item, created, storeErr = s.Store.InsertJourney(ctx, journey)
+		}
+		if storeErr != nil {
+			finished, _ := s.Store.FinishIngestion(ctx, ingestion.ID, "failed", len(parsed), result.Created, storeErr.Error(), rawArchived)
+			result.Ingestion, result.Journeys = finished, stored
+			return result, storeErr
 		}
 		if created {
-			createdCount++
+			result.Created++
 		}
 		stored = append(stored, item)
 	}
+	result.Journeys = stored
 	status := "imported"
-	if createdCount == 0 {
+	createdCount := result.Created
+	if reparse {
+		// The journeys an earlier attempt created still came from this
+		// message.
+		createdCount += ingestion.CreatedCount
+	} else if result.Created == 0 {
 		status = "duplicate"
 	}
 	finished, err := s.Store.FinishIngestion(ctx, ingestion.ID, status, len(stored), createdCount, "", rawArchived)
 	if err != nil {
-		return Result{Ingestion: ingestion, Journeys: stored, Created: createdCount}, err
+		result.Ingestion = ingestion
+		return result, err
 	}
-	return Result{Ingestion: finished, Journeys: stored, Created: createdCount}, nil
+	result.Ingestion = finished
+	return result, nil
 }
 
 func messageMetadata(raw []byte) (string, string) {

@@ -17,6 +17,10 @@ func DescribeFailure(detail string) string {
 	lower := strings.ToLower(detail)
 	fallbackFailed := strings.Contains(lower, "current timetable fallback also failed")
 	switch {
+	case strings.Contains(lower, strings.ToLower(errNoServiceInLoadedTimetable.Error())):
+		return "No trip in the loaded timetable, as for a line that runs only in another season, and the stations could not be located to draw it"
+	case strings.Contains(lower, strings.ToLower(errNoFixedRoute.Error())):
+		return "This ticket has no fixed route"
 	case strings.Contains(lower, timetableWindowMarker):
 		if fallbackFailed {
 			return "Timetable for this date is not published, and the current timetable has no matching connection"
