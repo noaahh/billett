@@ -49,24 +49,11 @@ func (a Authorization) Run(ctx context.Context) (string, error) {
 	redirectURI := "http://" + listener.Addr().String() + "/"
 	state := randomToken()
 	verifier := randomToken()
-	challenge := sha256.Sum256([]byte(verifier))
-
-	consent, err := url.Parse(a.AuthURL)
+	consentURL, err := buildConsentURL(a.AuthURL, a.ClientID, redirectURI, state, verifier)
 	if err != nil {
 		listener.Close()
 		return "", err
 	}
-	consent.RawQuery = url.Values{
-		"client_id":             {a.ClientID},
-		"redirect_uri":          {redirectURI},
-		"response_type":         {"code"},
-		"scope":                 {Scope},
-		"access_type":           {"offline"},
-		"prompt":                {"consent"},
-		"state":                 {state},
-		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
-		"code_challenge_method": {"S256"},
-	}.Encode()
 
 	type callback struct {
 		code string
@@ -103,7 +90,7 @@ func (a Authorization) Run(ctx context.Context) (string, error) {
 	defer server.Close()
 
 	if a.Prompt != nil {
-		a.Prompt(consent.String())
+		a.Prompt(consentURL)
 	}
 
 	var result callback
@@ -116,11 +103,44 @@ func (a Authorization) Run(ctx context.Context) (string, error) {
 		return "", result.err
 	}
 
-	token, err := requestToken(ctx, a.HTTPClient, a.TokenURL, url.Values{
+	refreshToken, err := exchangeCode(ctx, a.HTTPClient, a.TokenURL, a.ClientID, a.ClientSecret, result.code, verifier, redirectURI)
+	if errors.Is(err, errNoRefreshToken) {
+		return "", errors.New("Google returned no refresh token; remove billett under Third-party access in the Google account and run gmail-auth again")
+	}
+	return refreshToken, err
+}
+
+// buildConsentURL asks Google for offline access with a fresh consent, so it
+// returns a refresh token every time, bound to the PKCE verifier.
+func buildConsentURL(authURL, clientID, redirectURI, state, verifier string) (string, error) {
+	consent, err := url.Parse(authURL)
+	if err != nil {
+		return "", err
+	}
+	challenge := sha256.Sum256([]byte(verifier))
+	consent.RawQuery = url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"response_type":         {"code"},
+		"scope":                 {Scope},
+		"access_type":           {"offline"},
+		"prompt":                {"consent"},
+		"state":                 {state},
+		"code_challenge":        {base64.RawURLEncoding.EncodeToString(challenge[:])},
+		"code_challenge_method": {"S256"},
+	}.Encode()
+	return consent.String(), nil
+}
+
+var errNoRefreshToken = errors.New("Google returned no refresh token")
+
+// exchangeCode trades the consent callback's code for a refresh token.
+func exchangeCode(ctx context.Context, client *http.Client, tokenURL, clientID, clientSecret, code, verifier, redirectURI string) (string, error) {
+	token, err := requestToken(ctx, client, tokenURL, url.Values{
 		"grant_type":    {"authorization_code"},
-		"client_id":     {a.ClientID},
-		"client_secret": {a.ClientSecret},
-		"code":          {result.code},
+		"client_id":     {clientID},
+		"client_secret": {clientSecret},
+		"code":          {code},
 		"code_verifier": {verifier},
 		"redirect_uri":  {redirectURI},
 	})
@@ -128,7 +148,7 @@ func (a Authorization) Run(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("exchange consent code: %w", err)
 	}
 	if token.RefreshToken == "" {
-		return "", errors.New("Google returned no refresh token; remove billett under Third-party access in the Google account and run gmail-auth again")
+		return "", errNoRefreshToken
 	}
 	return token.RefreshToken, nil
 }

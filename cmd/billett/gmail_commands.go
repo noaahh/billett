@@ -68,28 +68,84 @@ func envDuration(name string, fallback time.Duration) (time.Duration, error) {
 	return duration, nil
 }
 
-// newGmailPoller returns nil when no Gmail credentials are configured.
-func newGmailPoller(database *store.Store, ingester *ingest.Service) (*mailpoll.Poller, time.Duration, error) {
-	credentials, err := gmailCredentials()
-	if err != nil || credentials.Empty() {
-		return nil, 0, err
+// gmailWebConsent reads the Web application OAuth client the dashboard's
+// consent flow uses, and the public URL its redirect URI starts with. It
+// returns nil when no Web client is configured.
+func gmailWebConsent() (*gmail.WebConsent, error) {
+	var client gmail.OAuthClient
+	var err error
+	if client.ID, err = envOrFile("BILLETT_GMAIL_WEB_CLIENT_ID"); err != nil {
+		return nil, err
+	}
+	if client.Secret, err = envOrFile("BILLETT_GMAIL_WEB_CLIENT_SECRET"); err != nil {
+		return nil, err
+	}
+	if client.ID == "" && client.Secret == "" {
+		return nil, nil
+	}
+	if !client.Complete() {
+		return nil, fmt.Errorf("the Gmail Web client needs BILLETT_GMAIL_WEB_CLIENT_ID and BILLETT_GMAIL_WEB_CLIENT_SECRET together")
+	}
+	publicURL := os.Getenv("BILLETT_PUBLIC_URL")
+	if publicURL == "" {
+		return nil, fmt.Errorf("the Gmail Web client needs BILLETT_PUBLIC_URL, the address the dashboard is reached at, to build its redirect URI")
+	}
+	redirectURI, err := gmail.RedirectURI(publicURL)
+	if err != nil {
+		return nil, err
+	}
+	return gmail.NewWebConsent(client.ID, client.Secret, redirectURI), nil
+}
+
+// gmailPolling is everything Gmail polling needs. Polling runs when either
+// the environment holds a complete grant or a Web client can obtain one from
+// the dashboard.
+type gmailPolling struct {
+	poller   *mailpoll.Poller
+	interval time.Duration
+	grants   gmail.Grants
+	// consent is nil without a Web client.
+	consent *gmail.WebConsent
+}
+
+// newGmailPolling returns nil when Gmail is not configured at all.
+func newGmailPolling(database *store.Store, ingester *ingest.Service) (*gmailPolling, error) {
+	bootstrap, err := gmailCredentials()
+	if err != nil {
+		return nil, err
+	}
+	consent, err := gmailWebConsent()
+	if err != nil {
+		return nil, err
+	}
+	if bootstrap.Empty() && consent == nil {
+		return nil, nil
 	}
 	interval, err := envDuration("BILLETT_GMAIL_INTERVAL", defaultGmailInterval)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	lookback, err := envDuration("BILLETT_GMAIL_LOOKBACK", defaultGmailLookback)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return &mailpoll.Poller{
-		Mailbox:  gmail.NewClient(credentials),
-		Store:    database,
-		Ingester: ingester,
-		Source:   "gmail",
-		Query:    envOr("BILLETT_GMAIL_QUERY", mailpoll.DefaultQuery),
-		Lookback: lookback,
-	}, interval, nil
+	grants := gmail.Grants{Bootstrap: bootstrap, Store: database}
+	if consent != nil {
+		grants.Web = gmail.OAuthClient{ID: consent.ClientID, Secret: consent.ClientSecret}
+	}
+	return &gmailPolling{
+		poller: &mailpoll.Poller{
+			Mailbox:  gmail.NewClientFrom(grants),
+			Store:    database,
+			Ingester: ingester,
+			Source:   "gmail",
+			Query:    envOr("BILLETT_GMAIL_QUERY", mailpoll.DefaultQuery),
+			Lookback: lookback,
+		},
+		interval: interval,
+		grants:   grants,
+		consent:  consent,
+	}, nil
 }
 
 func gmailAuth(arguments []string) error {
@@ -140,13 +196,14 @@ func fetchGmail(arguments []string) error {
 		return err
 	}
 	defer database.Close()
-	poller, _, err := newGmailPoller(database, &ingest.Service{Store: database, RawArchiveDir: *rawArchiveDir})
+	polling, err := newGmailPolling(database, &ingest.Service{Store: database, RawArchiveDir: *rawArchiveDir})
 	if err != nil {
 		return err
 	}
-	if poller == nil {
-		return fmt.Errorf("Gmail is not configured: set BILLETT_GMAIL_CLIENT_ID, BILLETT_GMAIL_CLIENT_SECRET and BILLETT_GMAIL_REFRESH_TOKEN")
+	if polling == nil {
+		return fmt.Errorf("Gmail is not configured: set BILLETT_GMAIL_CLIENT_ID, BILLETT_GMAIL_CLIENT_SECRET and BILLETT_GMAIL_REFRESH_TOKEN, or connect Gmail from the dashboard")
 	}
+	poller := polling.poller
 	from := time.Now().Add(-poller.Lookback)
 	if *since != "" {
 		if from, err = time.Parse("2006-01-02", *since); err != nil {

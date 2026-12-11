@@ -22,7 +22,7 @@ type Store struct {
 	path string
 }
 
-const CurrentSchemaVersion = 4
+const CurrentSchemaVersion = 5
 
 func Open(path string) (*Store, error) {
 	if path == "" {
@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		{version: 2, name: "journey evidence and provenance", apply: s.migrateJourneyEvidence},
 		{version: 3, name: "ingestion audit ledger", apply: s.migrateIngestionLedger},
 		{version: 4, name: "polled mail ledger", apply: s.migratePolledMessages},
+		{version: 5, name: "gmail grant", apply: s.migrateGmailGrant},
 	}
 	for _, migration := range migrations {
 		var applied int
@@ -248,6 +249,24 @@ CREATE TABLE IF NOT EXISTS polled_messages (
 `)
 	if err != nil {
 		return fmt.Errorf("create polled mail ledger: %w", err)
+	}
+	return nil
+}
+
+// migrateGmailGrant keeps the refresh token the dashboard's consent flow
+// obtained, so reconnecting Gmail needs no secret-file edit or redeploy. One
+// row at most: billett polls a single mailbox.
+func (s *Store) migrateGmailGrant(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+CREATE TABLE IF NOT EXISTS gmail_grant (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    client_id TEXT NOT NULL,
+    refresh_token TEXT NOT NULL,
+    connected_at TEXT NOT NULL
+);
+`)
+	if err != nil {
+		return fmt.Errorf("create gmail grant: %w", err)
 	}
 	return nil
 }
