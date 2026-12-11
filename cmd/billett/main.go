@@ -234,8 +234,12 @@ func seedDemo(arguments []string) error {
 	departureTime := flags.String("time", "08:46", "journey validity start")
 	validity := flags.Duration("validity", 4*time.Hour, "journey validity duration")
 	priceCHF := flags.Float64("price", 0, "synthetic ticket price in CHF")
+	sample := flags.Bool("sample", false, "seed a fictional journey log covering every dashboard state, without route lookups")
 	if err := flags.Parse(arguments); err != nil {
 		return err
+	}
+	if *sample {
+		return seedSample(*databasePath)
 	}
 	location, err := time.LoadLocation("Europe/Zurich")
 	if err != nil {
@@ -325,5 +329,6 @@ func usage() {
   billett verify-database file.sqlite
   billett smoke-route [-from Bern] [-to "Zürich HB"]
   billett seed-demo [-from Zürich] [-to Bern] [-date 2026-08-08] [-time 08:46]
+  billett seed-demo -sample [-db ./data/demo.sqlite]
   billett version`)
 }

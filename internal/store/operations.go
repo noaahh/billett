@@ -220,10 +220,109 @@ ON CONFLICT(id) DO UPDATE SET
 }
 
 func (s *Store) PatchJourney(ctx context.Context, id string, patch model.JourneyPatch) (model.Journey, error) {
-	journey, err := s.GetJourney(ctx, id)
+	journeys, err := s.PatchJourneys(ctx, []model.JourneyUpdate{{ID: id, JourneyPatch: patch}})
 	if err != nil {
 		return model.Journey{}, err
 	}
+	return journeys[0], nil
+}
+
+// MaxBulkJourneys caps one bulk update. It is far above a month of tickets,
+// and keeps a single transaction short.
+const MaxBulkJourneys = 500
+
+// PatchJourneys applies every update in one transaction, so a bulk confirm
+// either lands whole or not at all, and an undo restores all of it. A route
+// is rebuilt only when an update changes what the matcher reads: confirming
+// or excluding a journey, or editing its notes, keeps the route it has.
+func (s *Store) PatchJourneys(ctx context.Context, updates []model.JourneyUpdate) ([]model.Journey, error) {
+	if len(updates) == 0 {
+		return nil, fmt.Errorf("no journeys to update")
+	}
+	if len(updates) > MaxBulkJourneys {
+		return nil, fmt.Errorf("at most %d journeys can be updated at once", MaxBulkJourneys)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin journey update: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, update := range updates {
+		current, err := scanJourney(tx.QueryRowContext(ctx, selectColumns+` WHERE id = ?`, update.ID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("journey %s not found", update.ID)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read journey %s: %w", update.ID, err)
+		}
+		next, err := applyJourneyPatch(current, update.JourneyPatch)
+		if err != nil {
+			if len(updates) == 1 {
+				return nil, err
+			}
+			return nil, fmt.Errorf("journey %s: %w", update.ID, err)
+		}
+		if routeInputsChanged(current, next) {
+			_, err = tx.ExecContext(ctx, `
+UPDATE journeys
+SET journey_date = ?, origin_name = ?, destination_name = ?, valid_from = ?, valid_to = ?,
+    occurrence_status = ?, time_source = ?, notes = ?,
+    route_status = 'queued', route_progress = 0,
+    route_progress_message = 'Waiting for route matcher', route_geojson = '',
+    route_provider = '', route_summary = '', route_confidence = 0,
+    route_data_version = '', updated_at = ?
+WHERE id = ?
+`, next.JourneyDate, next.OriginName, next.DestinationName, next.ValidFrom,
+				next.ValidTo, next.OccurrenceStatus, next.TimeSource, next.Notes, now, update.ID)
+		} else {
+			_, err = tx.ExecContext(ctx, `
+UPDATE journeys
+SET occurrence_status = ?, notes = ?, updated_at = ?
+WHERE id = ?
+`, next.OccurrenceStatus, next.Notes, now, update.ID)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("update journey %s: %w", update.ID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit journey update: %w", err)
+	}
+	result := make([]model.Journey, 0, len(updates))
+	for _, update := range updates {
+		journey, err := s.GetJourney(ctx, update.ID)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, journey)
+	}
+	return result, nil
+}
+
+// routeInputsChanged tells whether the route matcher would see a different
+// journey: the stations, the date, the times or what the times mean.
+func routeInputsChanged(before, after model.Journey) bool {
+	return before.JourneyDate != after.JourneyDate ||
+		before.OriginName != after.OriginName ||
+		before.DestinationName != after.DestinationName ||
+		before.TimeSource != after.TimeSource ||
+		!sameInstant(before.ValidFrom, after.ValidFrom) ||
+		!sameInstant(before.ValidTo, after.ValidTo)
+}
+
+// sameInstant compares timestamps by the moment they name, since the
+// dashboard sends UTC while receipts are stored with the Swiss offset.
+func sameInstant(left, right string) bool {
+	if left == right {
+		return true
+	}
+	leftTime, leftErr := time.Parse(time.RFC3339, left)
+	rightTime, rightErr := time.Parse(time.RFC3339, right)
+	return leftErr == nil && rightErr == nil && leftTime.Equal(rightTime)
+}
+
+func applyJourneyPatch(journey model.Journey, patch model.JourneyPatch) (model.Journey, error) {
 	if patch.JourneyDate != nil {
 		if _, err := time.Parse("2006-01-02", *patch.JourneyDate); err != nil {
 			return model.Journey{}, fmt.Errorf("journeyDate must use YYYY-MM-DD")
@@ -272,22 +371,7 @@ func (s *Store) PatchJourney(ctx context.Context, id string, patch model.Journey
 			return model.Journey{}, fmt.Errorf("notes must not exceed 2000 characters")
 		}
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = s.db.ExecContext(ctx, `
-UPDATE journeys
-SET journey_date = ?, origin_name = ?, destination_name = ?, valid_from = ?, valid_to = ?,
-    occurrence_status = ?, time_source = ?, notes = ?,
-    route_status = 'queued', route_progress = 0,
-    route_progress_message = 'Waiting for route matcher', route_geojson = '',
-    route_provider = '', route_summary = '', route_confidence = 0,
-    route_data_version = '', updated_at = ?
-WHERE id = ?
-`, journey.JourneyDate, journey.OriginName, journey.DestinationName, journey.ValidFrom,
-		journey.ValidTo, journey.OccurrenceStatus, journey.TimeSource, journey.Notes, now, id)
-	if err != nil {
-		return model.Journey{}, fmt.Errorf("update journey: %w", err)
-	}
-	return s.GetJourney(ctx, id)
+	return journey, nil
 }
 
 func (s *Store) DeleteJourney(ctx context.Context, id string) error {

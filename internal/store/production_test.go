@@ -75,7 +75,9 @@ func TestProductionSchemaIngestionPatchDeleteAndBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if patched.OccurrenceStatus != status || patched.Notes != notes || patched.RouteStatus != "queued" {
+	// Neither the occurrence nor the notes feed the route matcher, so the
+	// route stays as it was.
+	if patched.OccurrenceStatus != status || patched.Notes != notes || patched.RouteStatus != "pending" {
 		t.Fatalf("patched journey: %+v", patched)
 	}
 
