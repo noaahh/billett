@@ -1,0 +1,87 @@
+From: SBB CFF FFS <noreply@order.info.sbb.ch>
+To: traveller@example.test
+Message-ID: <synthetic-easyride-rides@example.test>
+Subject: EasyRide Kaufquittung - Ihre Fahrten vom 14.03.2027
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="billett-test-boundary"
+
+--billett-test-boundary
+Content-Type: text/plain; charset="UTF-8"
+Content-Transfer-Encoding: quoted-printable
+
++++ EasyRide Kaufquittung - Ihre Fahrten vom 14.03.2027
+
+++ Abschnitt 1: Editorial
+
+Guten Tag Test Person
+
+Vielen Dank f=C3=BCr Ihre Reise mit EasyRide.
+
+Bestellnummer 100000000002
+
+Belastung
+Referenznummer 200000000002
+
+Zahlungsmittel
+Halbtax PLUS
+
+Datum
+15.03.2027
+
+Betrag
+CHF 11.20
+
+Ihre Fahrten vom 14.03.2027
+Reise von St. Gallen
+nach Herisau
+Klasse 2. Klasse
+Reise von Herisau, Bahnhof
+nach Herisau, Obstmarkt
+Klasse 2. Klasse
+Reise von Herisau
+nach St. Gallen
+Klasse 2. Klasse
+
+Verrechnete Billette
+Bestellnummer
+
+Artikel
+
+Ostwind Tageskarte
+3 Zonen, Zonen 210 211 230
+Referenznummer 300000000002
+Artikelnummer 9212
+
+Tarif
+
+2. Klasse, Halbtax-Abo
+g=C3=BCltig: 14.03.2027 00:00 =E2=80=93 15.03.2027 05:00
+
+Preis
+
+CHF 9.40
+inkl. 8.1% MWST
+
+Artikel
+
+Ostwind Einzelbillett
+1 Zone, Zone 230
+Referenznummer 300000000003
+Artikelnummer 9211
+
+Tarif
+
+2. Klasse, Halbtax-Abo
+g=C3=BCltig: 14.03.2027 18:05 =E2=80=93 14.03.2027 19:05
+
+Preis
+
+CHF 1.80
+inkl. 8.1% MWST
+
+Total
+CHF 11.20
+
+[Ende Abschnitt 1].
+
+--billett-test-boundary--

@@ -13,7 +13,18 @@ const (
 	// CoverageNetwork is a ticket valid across a network or area for a
 	// period, such as a Tageskarte or a GA, with no route of its own.
 	CoverageNetwork = "network"
+	// CoverageSupplement is a ticket that carries no traveller of its own:
+	// a bicycle ticket or a seat or bicycle-space reservation bought with
+	// the traveller's ticket for the same day. It names stations, counts in
+	// spend, and adds no trip, so the trip is not counted twice.
+	CoverageSupplement = "supplement"
 )
+
+// HasOwnRoute tells whether a ticket of this coverage is a trip of its own
+// that route matching should draw.
+func HasOwnRoute(coverage string) bool {
+	return coverage == CoverageRoute || coverage == ""
+}
 
 // RouteNotApplicable is the route status of a ticket without a fixed route.
 // Nothing queues it, so it never reaches route matching.
@@ -55,7 +66,8 @@ func ValidateStationName(name string) error {
 }
 
 // ValidateStations checks the station fields against the ticket's coverage:
-// a route needs a valid origin and destination, a network ticket has none.
+// a route or a supplement needs a valid origin and destination, a network
+// ticket has none.
 func (j Journey) ValidateStations() error {
 	switch j.Coverage {
 	case CoverageNetwork:
@@ -63,9 +75,9 @@ func (j Journey) ValidateStations() error {
 			return fmt.Errorf("a ticket without a fixed route has no origin, destination or via stations")
 		}
 		return nil
-	case CoverageRoute, "":
+	case CoverageRoute, CoverageSupplement, "":
 	default:
-		return fmt.Errorf("coverage must be %q or %q", CoverageRoute, CoverageNetwork)
+		return fmt.Errorf("coverage must be %q, %q or %q", CoverageRoute, CoverageNetwork, CoverageSupplement)
 	}
 	if err := ValidateStationName(j.OriginName); err != nil {
 		return fmt.Errorf("origin: %w", err)

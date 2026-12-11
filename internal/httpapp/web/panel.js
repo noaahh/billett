@@ -19,6 +19,9 @@ export function renderPanel(app) {
 
 function lead(journey) {
   const kind = J.reviewKind(journey);
+  if (J.isSupplement(journey)) {
+    return "A bicycle ticket or reservation bought with another ticket for the same trip. It counts in spend; the trip counts once, with the other ticket.";
+  }
   if (J.isNetwork(journey)) {
     return kind === "confirm" || kind === "waiting"
       ? "A pass you bought, valid without a fixed route. It counts in spend; confirm whether you used it."
@@ -162,6 +165,10 @@ function routeSection(app, journey) {
   if (J.isNetwork(journey)) {
     return h("section", h("h3", "Route"),
       h("p.route-state", "None: the pass is valid across its area, so billett looks no route up for it."));
+  }
+  if (J.isSupplement(journey)) {
+    return h("section", h("h3", "Route"),
+      h("p.route-state", "Drawn with the ticket it goes with, so this trip is not counted twice."));
   }
   const rebuild = h("button.btn", {
     type: "button", disabled: J.isRouteActive(journey), onclick: () => app.rebuild([journey.id]),

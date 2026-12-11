@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"mime"
 	"net/mail"
@@ -91,7 +92,7 @@ func (s *Service) ingest(ctx context.Context, raw []byte, source Source, reparse
 	parsed, parseErr := emailparse.ParseAll(raw, source.Name)
 	if parseErr != nil {
 		status := "failed"
-		if !emailparse.IsSupportedSubject(subject) {
+		if !emailparse.IsSupportedSubject(subject) || errors.Is(parseErr, emailparse.ErrNoTicket) {
 			status = "rejected"
 		}
 		kept := 0

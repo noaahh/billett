@@ -256,3 +256,72 @@ VALUES ('old-pass', 'pass-hash', '<pass@example.test>', 'Ihr Online-Kauf bei der
 		t.Fatalf("day pass after reparse: %+v", got)
 	}
 }
+
+func TestSupplementKeepsStationsAndIsNeverQueued(t *testing.T) {
+	ctx := context.Background()
+	database := openTestStore(t)
+	bicycle := parsedTicket("bicycle")
+	bicycle.Coverage = model.CoverageSupplement
+	bicycle.FareReduction = "Velo"
+	stored, _, err := database.InsertJourney(ctx, bicycle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.RouteStatus != model.RouteNotApplicable || stored.OriginName != "Lausanne" {
+		t.Fatalf("stored supplement: status %q, origin %q", stored.RouteStatus, stored.OriginName)
+	}
+	if _, err := database.QueueRoute(ctx, stored.ID); !errors.Is(err, ErrNoFixedRoute) {
+		t.Fatalf("queue route: got %v, want ErrNoFixedRoute", err)
+	}
+	if queued, err := database.RequeueRoutes(ctx, RequeueAll); err != nil || queued != 0 {
+		t.Fatalf("requeue: queued %d, err %v", queued, err)
+	}
+	// Its stations can be corrected; no route is queued for them.
+	origin := "Sion"
+	patched, err := database.PatchJourney(ctx, stored.ID, model.JourneyPatch{OriginName: &origin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if patched.OriginName != "Sion" || patched.RouteStatus != model.RouteNotApplicable {
+		t.Fatalf("patched supplement: origin %q, status %q", patched.OriginName, patched.RouteStatus)
+	}
+	bad := "Wagen 4"
+	if _, err := database.PatchJourney(ctx, stored.ID, model.JourneyPatch{OriginName: &bad}); err == nil {
+		t.Fatal("a seat was accepted as a supplement's station")
+	}
+}
+
+func TestReparseTurnsMisreadReservationIntoSupplement(t *testing.T) {
+	ctx := context.Background()
+	database := openTestStore(t)
+	// Version 5 stored a bicycle-space reservation with its carriage and
+	// place as the stations, and queued a route between them.
+	if _, err := database.db.ExecContext(ctx, `
+INSERT INTO journeys (id, source_hash, message_id, email_subject, journey_date, origin_name, destination_name,
+    valid_from, valid_to, fare_product, price_cents, evidence_type, occurrence_status, time_source,
+    route_status, route_summary, created_at, updated_at)
+VALUES ('old-reservation', 'reservation-hash', '<order@example.test>#ticket-1', 'Ihr Online-Kauf bei der SBB',
+    '2027-04-11', 'Wagen 4', 'Platz 21 Velohaken unten', '2027-04-11T08:12:00+02:00', '2027-04-11T09:20:00+02:00',
+    'Yverdon-les-Bains', 200, 'ticket', 'unconfirmed', 'validity_window', 'error',
+    'transport API returned no route candidates', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	parsed := parsedTicket("reservation-hash")
+	parsed.MessageID = "<order@example.test>#ticket-1"
+	parsed.JourneyDate, parsed.ValidFrom, parsed.ValidTo = "2027-04-11", "2027-04-11T08:12:00+02:00", "2027-04-11T09:20:00+02:00"
+	parsed.OriginName, parsed.DestinationName, parsed.Via = "Biel/Bienne", "Yverdon-les-Bains", nil
+	parsed.FareProduct, parsed.PriceCents = "Veloplatzreservierung", 200
+	parsed.Coverage, parsed.RouteStatus = model.CoverageSupplement, model.RouteNotApplicable
+	outcome, err := database.ReparseJourney(ctx, parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := outcome.Journey
+	if outcome.Created || got.ID != "old-reservation" {
+		t.Fatalf("reparse created a second record: %+v", outcome)
+	}
+	if got.Coverage != model.CoverageSupplement || got.OriginName != "Biel/Bienne" ||
+		got.RouteStatus != model.RouteNotApplicable || got.RouteSummary != "" || outcome.Requeued {
+		t.Fatalf("reservation after reparse: %+v", got)
+	}
+}

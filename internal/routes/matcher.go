@@ -70,7 +70,7 @@ func (m *Matcher) Match(ctx context.Context, journey model.Journey) (model.Route
 }
 
 func (m *Matcher) MatchWithProgress(ctx context.Context, journey model.Journey, progress ProgressFunc) (model.RouteUpdate, error) {
-	if journey.Coverage == model.CoverageNetwork {
+	if !model.HasOwnRoute(journey.Coverage) {
 		return model.RouteUpdate{}, errNoFixedRoute
 	}
 	reportProgress(progress, 10, "Reading journey times")

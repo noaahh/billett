@@ -92,11 +92,11 @@ function periodHeader(app) {
 // confirmed yet and the ones not travelled.
 export function summarySentence(journeys, label) {
   if (journeys.length === 0) return [`No journeys in ${label === "All time" ? "your log yet" : label}.`];
-  const confirmed = journeys.filter(J.isConfirmed);
+  const confirmed = journeys.filter((journey) => J.isConfirmed(journey) && J.isTrip(journey));
   const km = confirmed.reduce((sum, journey) => sum + J.distanceKm(journey), 0);
   const minutes = confirmed.reduce((sum, journey) => sum + J.durationMinutes(journey), 0);
   const spend = journeys.reduce((sum, journey) => sum + journey.priceCents, 0);
-  const open = journeys.filter(J.isUnconfirmed).length;
+  const open = journeys.filter((journey) => J.isUnconfirmed(journey) && J.isTrip(journey)).length;
   const notTravelled = journeys.filter(J.isExcluded).length;
   const fig = (text) => h("span.fig", text);
   const parts = [

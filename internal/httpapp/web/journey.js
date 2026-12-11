@@ -16,6 +16,11 @@ export const hasRoute = (journey) => Boolean(journey.routeGeojson);
 // A day pass or travelcard: valid across an area, with no stations and no
 // route to find. It counts in spend like any ticket.
 export const isNetwork = (journey) => journey.coverage === "network";
+// A bicycle ticket or a reservation bought with another ticket for the same
+// trip. It counts in spend; the trip counts once, with the other ticket.
+export const isSupplement = (journey) => journey.coverage === "supplement";
+// Journeys that are trips: every record but a supplement.
+export const isTrip = (journey) => !isSupplement(journey);
 // Recorded by EasyRide or typed in by the owner: the only times that count as
 // time on the move.
 export const reliableTime = (journey) => journey.timeSource === "recorded" || journey.timeSource === "user_supplied";
@@ -37,6 +42,7 @@ export function isFuture(journey) {
 // Estimated routes are a result, not a problem, and stay out.
 export function reviewKind(journey) {
   if (isExcluded(journey)) return null;
+  if (isSupplement(journey)) return null;
   if (isUnconfirmed(journey)) return isFuture(journey) ? "waiting" : "confirm";
   if (isNetwork(journey) || isRouteActive(journey)) return null;
   if (journey.routeStatus === "error" || !hasRoute(journey)) return "failed";
@@ -159,6 +165,7 @@ export function validityText(journey) {
 export function distanceCell(journey) {
   if (isExcluded(journey)) return { text: "", tone: "" };
   if (isNetwork(journey)) return { text: "no fixed route", tone: "pencil" };
+  if (isSupplement(journey)) return { text: "add-on", tone: "pencil" };
   if (isRouteActive(journey)) return { text: "finding route", tone: "pencil" };
   if (!hasRoute(journey)) return { text: "no route", tone: "pencil" };
   const km = formatDistance(distanceKm(journey));

@@ -19,9 +19,11 @@ type Journey struct {
 	// in travel order. Route matching asks the timetable for connections
 	// through them.
 	Via []string `json:"via,omitempty"`
-	// Coverage tells whether the ticket has a fixed route: CoverageRoute, or
+	// Coverage tells whether the ticket has a fixed route: CoverageRoute;
 	// CoverageNetwork for a day pass or travelcard, which has neither origin
-	// nor destination and is never sent to route matching.
+	// nor destination; or CoverageSupplement for a bicycle ticket or a
+	// reservation that goes with another ticket. Only CoverageRoute is sent
+	// to route matching.
 	Coverage             string          `json:"coverage"`
 	ValidFrom            string          `json:"validFrom"`
 	ValidTo              string          `json:"validTo"`

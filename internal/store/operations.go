@@ -266,7 +266,7 @@ func (s *Store) PatchJourneys(ctx context.Context, updates []model.JourneyUpdate
 		}
 		next.EditedFields = editedFields(current, next)
 		switch {
-		case routeInputsChanged(current, next) && next.Coverage != model.CoverageNetwork:
+		case routeInputsChanged(current, next) && model.HasOwnRoute(next.Coverage):
 			_, err = tx.ExecContext(ctx, `
 UPDATE journeys
 SET journey_date = ?, origin_name = ?, destination_name = ?, via = ?, valid_from = ?, valid_to = ?,
@@ -280,14 +280,15 @@ WHERE id = ?
 				next.ValidTo, next.OccurrenceStatus, next.TimeSource, next.Notes,
 				encodeList(next.EditedFields), now, update.ID)
 		case routeInputsChanged(current, next):
-			// A ticket without a fixed route has no route to rebuild.
+			// A pass or a supplement has no route of its own to rebuild.
 			_, err = tx.ExecContext(ctx, `
 UPDATE journeys
-SET journey_date = ?, valid_from = ?, valid_to = ?, occurrence_status = ?, time_source = ?,
-    notes = ?, edited_fields = ?, updated_at = ?
+SET journey_date = ?, origin_name = ?, destination_name = ?, via = ?, valid_from = ?, valid_to = ?,
+    occurrence_status = ?, time_source = ?, notes = ?, edited_fields = ?, updated_at = ?
 WHERE id = ?
-`, next.JourneyDate, next.ValidFrom, next.ValidTo, next.OccurrenceStatus, next.TimeSource,
-				next.Notes, encodeList(next.EditedFields), now, update.ID)
+`, next.JourneyDate, next.OriginName, next.DestinationName, encodeList(next.Via), next.ValidFrom,
+				next.ValidTo, next.OccurrenceStatus, next.TimeSource, next.Notes,
+				encodeList(next.EditedFields), now, update.ID)
 		default:
 			_, err = tx.ExecContext(ctx, `
 UPDATE journeys
